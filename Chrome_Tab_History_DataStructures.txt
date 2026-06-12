@@ -1,0 +1,1310 @@
+================================================================================
+        GOOGLE CHROME MULTIPLE TABS — DATA STRUCTURES BEHIND HISTORY TRACKING
+================================================================================
+
+
+================================================================================
+  SECTION 1 — INTRODUCTION & BIG PICTURE
+================================================================================
+
+When you open Google Chrome and start browsing across multiple tabs, three distinct "history tracking" problems are happening simultaneously:
+
+  (A) PER-TAB NAVIGATION HISTORY
+      → "What page was I on before this one? Where do Back and Forward go?"
+      → Primary Data Structure: STACK (two stacks per tab)
+
+  (B) MULTI-TAB MANAGEMENT
+      → "What tabs are open? In what order? Which is active?"
+      → Primary Data Structure: DOUBLY-LINKED LIST (or ArrayList of Tab objects)
+
+  (C) GLOBAL BROWSER HISTORY
+      → "What URLs have I ever visited across all tabs and sessions?"
+      → Primary Data Structure: HASH MAP + TIME-SORTED LIST (backed by SQLite)
+
+Each of these serves a different purpose and uses a different data structure optimized for that specific access pattern.
+
+
+================================================================================
+  SECTION 2 — THE CORE ANSWER: WHAT DATA STRUCTURE TRACKS YOUR HISTORY?
+================================================================================
+
+THE SHORT ANSWER:
+  A STACK — specifically, a pair of stacks per tab (Back Stack + Forward Stack).
+
+THE COMPLETE ANSWER:
+  Chrome uses a combination of three data structures working together:
+
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  Data Structure   │  Where Used                │  Operation      │
+  ├──────────────────────────────────────────────────────────────────┤
+  │  Stack (x2)       │  Per-tab back/forward nav  │  push / pop     │
+  │  LinkedList/Array │  Tab bar (open tabs)       │  insert / remove│
+  │  HashMap + List   │  Global history (Ctrl+H)   │  put / get      │
+  └──────────────────────────────────────────────────────────────────┘
+
+WHY A STACK?
+  The Stack is a Last-In, First-Out (LIFO) structure. This perfectly mirrors back-navigation behavior: - The LAST page you visited is the FIRST one you return to when pressing Back.
+  This is the textbook use-case for a Stack data structure. The "Back" button is just pop() on the back-stack. The "Forward" button is pop() on the forward-stack.
+
+
+================================================================================
+  SECTION 3 — THE STACK: BACK & FORWARD NAVIGATION (PER-TAB)
+================================================================================
+Each open tab maintains TWO stacks:
+
+    BACK STACK                      FORWARD STACK
+    ┌───────────┐                   ┌───────────┐
+    │ google.com│  ← TOP            │           │  ← TOP (empty at start)
+    │ yahoo.com │                   │           │
+    │ bing.com  │                   │           │
+    └───────────┘                   └───────────┘
+       (history)                     (future after going back)
+
+
+SCENARIO — User browses: bing.com → yahoo.com → google.com
+─────────────────────────────────────────────────────────
+  Step 1: Navigate to bing.com
+    Back Stack:  []
+    Current URL: bing.com
+    Forward Stack: []
+
+  Step 2: Navigate to yahoo.com
+    Back Stack:  [bing.com]
+    Current URL: yahoo.com
+    Forward Stack: []
+
+  Step 3: Navigate to google.com
+    Back Stack:  [bing.com, yahoo.com]
+    Current URL: google.com
+    Forward Stack: []
+
+  Step 4: User presses BACK (goBack())
+    → Pop from Back Stack → push current to Forward Stack
+    Back Stack:  [bing.com]
+    Current URL: yahoo.com
+    Forward Stack: [google.com]
+
+  Step 5: User presses BACK again
+    Back Stack:  []
+    Current URL: bing.com
+    Forward Stack: [google.com, yahoo.com]
+
+  Step 6: User presses FORWARD (goForward())
+    → Pop from Forward Stack → push current to Back Stack
+    Back Stack:  [bing.com]
+    Current URL: yahoo.com
+    Forward Stack: [google.com]
+
+  Step 7: User navigates to a NEW site (amazon.com)
+    → Forward Stack is CLEARED (new branch of history)
+    Back Stack:  [bing.com, yahoo.com]
+    Current URL: amazon.com
+    Forward Stack: []  ← CLEARED
+
+KEY RULES:
+  • navigate(url) → push current to back stack, clear forward stack
+  • goBack()      → pop back stack → push current to forward stack
+  • goForward()   → pop forward stack → push current to back stack
+  • New navigation always destroys forward history (you've created a new branch)
+
+
+================================================================================
+  SECTION 4 — TAB MANAGER: MANAGING MULTIPLE TABS (List / Deque)
+================================================================================
+The collection of open tabs in Chrome's tab bar is managed as an ordered list, commonly implemented as a doubly-linked list or dynamic array (ArrayList).
+
+Why a Doubly-Linked List is ideal for tabs:
+  • O(1) insertion: Opening a new tab inserts a node after the active tab.
+  • O(1) deletion: Closing a tab removes a node by reference.
+  • O(n) traversal: Ctrl+Tab cycles through tabs in order.
+  • Maintains ORDER: Tabs appear in the bar in insertion order.
+
+Tab Object model:
+  Each "tab node" stores:
+    - tabId       (unique integer)
+    - backStack   (Stack<String>)
+    - forwardStack(Stack<String>)
+    - currentURL  (String)
+    - title       (String)
+    - isActive    (boolean)
+
+Operations on the Tab List:
+  • openNewTab()     → add(new BrowserTab(...)) — O(1) amortized
+  • closeTab(id)     → remove tab by id — O(n) for ArrayList, O(1) for LinkedList
+  • switchTab(id)    → set active tab — O(n)
+  • getActiveTab()   → O(1) if reference is cached
+  • reorderTab()     → move tab position in list — relevant for drag-and-drop
+
+
+================================================================================
+  SECTION 5 — GLOBAL BROWSER HISTORY (HashMap + Sorted List)
+================================================================================
+
+The "History" panel (Ctrl+H in Chrome) shows ALL URLs you've ever visited, across all tabs and sessions. This requires a different data structure:
+
+  PRIMARY LOOKUP  → HashMap<String, HistoryEntry>
+    - Key:   URL string
+    - Value: HistoryEntry object (url, title, visitCount, lastVisitTime)
+    - Purpose: O(1) lookup — "Have I visited this URL before?"
+    - Also enables: showing the purple visited-link color on pages
+
+  CHRONOLOGICAL LIST → List<HistoryEntry> sorted by timestamp (descending)
+    - Purpose: Displaying history in time order ("Today", "Yesterday", etc.)
+    - Can be a sorted TreeMap<Long, HistoryEntry> keyed by timestamp
+
+  IN CHROMIUM'S ACTUAL CODE:
+    - Stored persistently in a SQLite database file: "History" (no extension)
+    - Location on Windows: %LOCALAPPDATA%\Google\Chrome\User Data\Default\History
+    - Location on macOS:   ~/Library/Application Support/Google/Chrome/Default/History
+    - Location on Linux:   ~/.config/google-chrome/Default/History
+    - In-memory: uses a VisitedLinkSet (Bloom filter variant) for fast link coloring
+    - The table "urls" stores each URL and metadata
+    - The table "visits" stores each visit event (same URL can have many visits)
+
+
+================================================================================
+  SECTION 6 — CHROMIUM'S REAL-WORLD IMPLEMENTATION NOTES
+================================================================================
+
+Chromium (the open-source engine behind Chrome) uses these key classes:
+
+  NavigationController (content/browser/renderer_host/navigation_controller_impl.cc)
+    → Manages per-tab back/forward navigation
+    → Uses: std::vector<NavigationEntry> entries_ with an int current_index_
+    → This is essentially an ArrayList + current-position pointer, not two stacks
+    → Why? It allows efficient "jump to arbitrary history entry" (long-press Back)
+
+  Note on "List + index" vs "Two Stacks":
+    Both approaches are equivalent for simple back/forward navigation, but
+    Chrome uses the List+Index model because:
+      (a) Long-pressing the Back button shows ALL previous pages in a dropdown
+      (b) Extensions can jump to arbitrary history positions
+      (c) It's more memory-efficient (single allocation vs two stack objects)
+
+  TabStripModel (chrome/browser/ui/tabs/tab_strip_model.cc)
+    → Manages the tab bar
+    → Uses: std::vector<std::unique_ptr<TabContents>> — essentially an ArrayList
+
+  HistoryService (components/history/core/browser/history_service.cc)
+    → Manages global browsing history
+    → Uses: SQLite + in-memory URLDatabase with hash maps for fast lookup
+    → Also uses a VisitedLinkSet (a Bloom filter) for O(1) "visited?" checks
+
+  In-Memory vs On-Disk:
+    • Back/Forward history: IN-MEMORY only (lost when tab closes)
+    • Tab list: IN-MEMORY (session restore writes it to disk periodically)
+    • Global history: ON-DISK (SQLite), cached in-memory for performance
+
+
+================================================================================
+  SECTION 7 — JAVA CODE: BrowserTab (Stack-based Per-Tab Navigation)
+================================================================================
+
+/*
+ * BrowserTab.java
+ *
+ * Models a single Chrome browser tab.
+ * Uses TWO Stacks to manage back/forward navigation history.
+ *
+ * Back Stack  → stores pages visited BEFORE the current page
+ * Forward Stack → stores pages visited AFTER pressing Back
+ */
+
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Collections;
+import java.util.List;
+import java.util.ArrayList;
+
+public class BrowserTab {
+
+    private final int tabId;
+    private String currentUrl;
+    private String currentTitle;
+
+    // LIFO stack of URLs the user navigated away from
+    private final Deque<String> backStack;
+
+    // LIFO stack of URLs available after pressing Back
+    private final Deque<String> forwardStack;
+
+    // Constructor
+    public BrowserTab(int tabId, String initialUrl) {
+        this.tabId        = tabId;
+        this.currentUrl   = initialUrl;
+        this.currentTitle = initialUrl;
+        this.backStack    = new ArrayDeque<>();
+        this.forwardStack = new ArrayDeque<>();
+    }
+
+    /*
+     * Navigate to a new URL.
+     * Pushes current URL onto back stack and CLEARS forward stack.
+     * Time Complexity: O(1)
+     */
+    public void navigate(String url) {
+        if (currentUrl != null && !currentUrl.isEmpty()) {
+            backStack.push(currentUrl);   // Save current page to back history
+        }
+        forwardStack.clear();             // New navigation destroys forward history
+        this.currentUrl = url;
+        this.currentTitle = url;          // Simplified: title = url
+        System.out.println("[Tab " + tabId + "] Navigated to: " + url);
+    }
+
+    /*
+     * Go back to the previous page.
+     * Pops from back stack → pushes current to forward stack.
+     * Time Complexity: O(1)
+     */
+    public String goBack() {
+        if (backStack.isEmpty()) {
+            System.out.println("[Tab " + tabId + "] Cannot go back — no history.");
+            return currentUrl;
+        }
+        forwardStack.push(currentUrl);   // Save current to forward history
+        currentUrl = backStack.pop();    // Restore previous page
+        System.out.println("[Tab " + tabId + "] Went back to: " + currentUrl);
+        return currentUrl;
+    }
+
+    /*
+     * Go forward (after having gone back).
+     * Pops from forward stack → pushes current to back stack.
+     * Time Complexity: O(1)
+     */
+    public String goForward() {
+        if (forwardStack.isEmpty()) {
+            System.out.println("[Tab " + tabId + "] Cannot go forward — no forward history.");
+            return currentUrl;
+        }
+        backStack.push(currentUrl);       // Save current to back history
+        currentUrl = forwardStack.pop();  // Restore next page
+        System.out.println("[Tab " + tabId + "] Went forward to: " + currentUrl);
+        return currentUrl;
+    }
+
+    /*
+     * Reload the current page (no history change).
+     * Time Complexity: O(1)
+     */
+    public void reload() {
+        System.out.println("[Tab " + tabId + "] Reloaded: " + currentUrl);
+    }
+
+    /*
+     * Get all back history as an ordered list (most recent first).
+     * Time Complexity: O(n)
+     */
+    public List<String> getBackHistory() {
+        return new ArrayList<>(backStack);  // Top of deque = index 0
+    }
+
+    /*
+     * Get all forward history as an ordered list (most recent first).
+     * Time Complexity: O(n)
+     */
+    public List<String> getForwardHistory() {
+        return new ArrayList<>(forwardStack);
+    }
+
+    // Getters
+    public int getTabId()        { return tabId; }
+    public String getCurrentUrl(){ return currentUrl; }
+    public boolean canGoBack()   { return !backStack.isEmpty(); }
+    public boolean canGoForward(){ return !forwardStack.isEmpty(); }
+
+    @Override
+    public String toString() {
+        return String.format("Tab[id=%d | url=%s | backDepth=%d | forwardDepth=%d]",
+                tabId, currentUrl, backStack.size(), forwardStack.size());
+    }
+}
+
+Explanation of the BrowserTab class:
+PURPOSE:
+  Models a single browser tab with back/forward navigation using two stacks.
+ 
+────────────────────────────────────────────────────────────────────────────────
+FIELDS:
+────────────────────────────────────────────────────────────────────────────────
+  • tabId
+    → A unique integer ID for the tab (e.g., Tab 1, Tab 2)
+ 
+  • currentUrl
+    → The URL currently loaded in this tab
+ 
+  • currentTitle
+    → The page title (simplified to equal the URL here)
+ 
+  • backStack
+    → A Deque<String> acting as a LIFO stack
+    → Stores pages you came FROM
+ 
+  • forwardStack
+    → A Deque<String> acting as a LIFO stack
+    → Stores pages available after pressing Back
+ 
+────────────────────────────────────────────────────────────────────────────────
+CONSTRUCTOR — BrowserTab(int tabId, String initialUrl):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Assigns the tab its unique ID
+  Step 2 → Sets the initial URL as the current page
+  Step 3 → Initializes both stacks as empty ArrayDeque objects (no history yet)
+
+ 
+────────────────────────────────────────────────────────────────────────────────
+METHOD — navigate(String url):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Checks if there is a current URL (not null/empty)
+  Step 2 → If yes, PUSHES the current URL onto the backStack
+           (saving where you were)
+  Step 3 → CLEARS the forwardStack entirely
+           Navigating to a new page destroys forward history
+           (you have created a new branch)
+  Step 4 → Sets currentUrl to the new URL
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — goBack():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Checks if backStack is empty
+           If so, prints "Cannot go back" and returns
+  Step 2 → PUSHES currentUrl onto forwardStack
+           (so you can go forward again later)
+  Step 3 → POPS the top of backStack and sets it as the new currentUrl
+  Step 4 → Returns the restored URL
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — goForward():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Checks if forwardStack is empty
+           If so, prints "Cannot go forward"
+  Step 2 → PUSHES currentUrl onto backStack
+  Step 3 → POPS the top of forwardStack and sets it as currentUrl
+  Step 4 → Returns the restored URL
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — reload():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Simply prints the current URL
+           No stack changes (reloading does not affect history)
+
+
+────────────────────────────────────────────────────────────────────────────────
+METHODS — getBackHistory() / getForwardHistory():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Return a snapshot ArrayList copy of each stack
+  Step 2 → The top of the Deque (most recently pushed) appears at index 0
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+HELPER GETTERS:
+────────────────────────────────────────────────────────────────────────────────
+  • canGoBack()
+    → Returns true if backStack is not empty
+ 
+  • canGoForward()
+    → Returns true if forwardStack is not empty
+ 
+  • toString()
+    → Prints a summary: tab ID, current URL, and depth of both stacks
+
+
+================================================================================
+  SECTION 8 — JAVA CODE: TabManager (Multiple Tab Management)
+================================================================================
+/*
+ * TabManager.java
+ *
+ * Models Chrome's tab strip.
+ * Uses a LinkedList of BrowserTab objects (insertion-order, fast add/remove).
+ * Maintains a reference to the currently active tab.
+ */
+
+import java.util.LinkedList;
+import java.util.Iterator;
+
+public class TabManager {
+
+    // LinkedList preserves insertion order and offers O(1) add/remove by reference
+    private final LinkedList<BrowserTab> tabs;
+    private BrowserTab activeTab;
+    private int nextTabId;
+
+    public TabManager() {
+        this.tabs      = new LinkedList<>();
+        this.activeTab = null;
+        this.nextTabId = 1;
+    }
+
+    /*
+     * Open a new tab with a given URL.
+     * Inserts after the current active tab (mimics Chrome's behavior).
+     * Time Complexity: O(n) for insertion in middle, O(1) for add at end.
+     */
+    public BrowserTab openNewTab(String url) {
+        BrowserTab newTab = new BrowserTab(nextTabId++, url);
+
+        if (activeTab == null) {
+            tabs.addLast(newTab);
+        } else {
+            // Insert right after the current active tab
+            int activeIndex = tabs.indexOf(activeTab);
+            tabs.add(activeIndex + 1, newTab);
+        }
+
+        setActiveTab(newTab.getTabId());
+        System.out.println("[TabManager] Opened Tab " + newTab.getTabId() +
+                " → " + url + " | Total tabs: " + tabs.size());
+        return newTab;
+    }
+
+    /*
+     * Close a tab by its ID.
+     * Activates the next available tab automatically.
+     * Time Complexity: O(n)
+     */
+    public void closeTab(int tabId) {
+        Iterator<BrowserTab> it = tabs.iterator();
+        BrowserTab toRemove = null;
+        while (it.hasNext()) {
+            BrowserTab tab = it.next();
+            if (tab.getTabId() == tabId) {
+                toRemove = tab;
+                break;
+            }
+        }
+
+        if (toRemove == null) {
+            System.out.println("[TabManager] Tab " + tabId + " not found.");
+            return;
+        }
+
+        int index = tabs.indexOf(toRemove);
+        tabs.remove(toRemove);
+        System.out.println("[TabManager] Closed Tab " + tabId +
+                " | Remaining tabs: " + tabs.size());
+
+        // Auto-activate the next available tab
+        if (toRemove == activeTab) {
+            if (!tabs.isEmpty()) {
+                int newIndex = Math.min(index, tabs.size() - 1);
+                activeTab = tabs.get(newIndex);
+                System.out.println("[TabManager] Auto-switched to Tab " +
+                        activeTab.getTabId());
+            } else {
+                activeTab = null;
+                System.out.println("[TabManager] No tabs remaining.");
+            }
+        }
+    }
+
+    /*
+     * Switch the active tab by ID.
+     * Time Complexity: O(n)
+     */
+    public BrowserTab switchToTab(int tabId) {
+        for (BrowserTab tab : tabs) {
+            if (tab.getTabId() == tabId) {
+                activeTab = tab;
+                System.out.println("[TabManager] Switched to Tab " + tabId +
+                        " → " + tab.getCurrentUrl());
+                return tab;
+            }
+        }
+        System.out.println("[TabManager] Tab " + tabId + " not found.");
+        return null;
+    }
+
+    /*
+     * Cycle to the next tab (Ctrl+Tab behavior).
+     * Time Complexity: O(n)
+     */
+    public BrowserTab nextTab() {
+        if (tabs.isEmpty()) return null;
+        int idx = tabs.indexOf(activeTab);
+        int nextIdx = (idx + 1) % tabs.size();  // Wrap around
+        activeTab = tabs.get(nextIdx);
+        System.out.println("[TabManager] Cycled to Tab " + activeTab.getTabId());
+        return activeTab;
+    }
+
+    /*
+     * Cycle to the previous tab (Ctrl+Shift+Tab behavior).
+     * Time Complexity: O(n)
+     */
+    public BrowserTab prevTab() {
+        if (tabs.isEmpty()) return null;
+        int idx = tabs.indexOf(activeTab);
+        int prevIdx = (idx - 1 + tabs.size()) % tabs.size();  // Wrap around
+        activeTab = tabs.get(prevIdx);
+        System.out.println("[TabManager] Cycled back to Tab " + activeTab.getTabId());
+        return activeTab;
+    }
+
+    /*
+     * Activate a tab by setting it as active.
+     */
+    private void setActiveTab(int tabId) {
+        for (BrowserTab tab : tabs) {
+            if (tab.getTabId() == tabId) {
+                activeTab = tab;
+                return;
+            }
+        }
+    }
+
+    // Getters
+    public BrowserTab getActiveTab() { return activeTab; }
+    public int getTabCount()         { return tabs.size(); }
+
+    /*
+     * Print all tabs in the tab bar (like Chrome's tab strip).
+     */
+    public void printTabBar() {
+        System.out.println("\n──────────────── TAB BAR ────────────────");
+        for (BrowserTab tab : tabs) {
+            String marker = (tab == activeTab) ? " ◄ ACTIVE" : "";
+            System.out.printf("  [Tab %d] %-35s Back:%d  Fwd:%d%s%n",
+                    tab.getTabId(),
+                    tab.getCurrentUrl(),
+                    tab.getBackHistory().size(),
+                    tab.getForwardHistory().size(),
+                    marker);
+        }
+        System.out.println("─────────────────────────────────────────\n");
+    }
+}
+
+Explanation of the TabManager class:
+PURPOSE:
+  Models Chrome's tab strip — manages all open tabs as an ordered LinkedList.
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+FIELDS:
+────────────────────────────────────────────────────────────────────────────────
+  • tabs
+    → A LinkedList<BrowserTab> that holds all open tabs in left-to-right order
+ 
+  • activeTab
+    → A direct reference to whichever tab is currently in focus
+ 
+  • nextTabId
+    → A counter that auto-increments to give each new tab a unique ID
+
+
+────────────────────────────────────────────────────────────────────────────────
+CONSTRUCTOR — TabManager():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Initializes an empty LinkedList
+  Step 2 → Sets activeTab to null (no tabs open yet)
+  Step 3 → Sets nextTabId to 1
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — openNewTab(String url):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Creates a new BrowserTab object with the next available ID
+  Step 2 → If no tab is active, adds the new tab at the END of the list
+  Step 3 → If a tab is already active, finds its index and INSERTS the new tab
+           immediately after it
+           (mimicking Chrome's behavior — new tab opens next to the current one)
+  Step 4 → Makes the new tab the active tab
+  Step 5 → Returns the new BrowserTab object
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — closeTab(int tabId):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Iterates through the LinkedList to find the tab with the matching ID
+  Step 2 → If not found, prints "not found" and exits
+  Step 3 → Records the tab's index position BEFORE removing it
+  Step 4 → Removes the tab from the list
+  Step 5 → If the closed tab WAS the active tab, auto-selects the next available
+           tab using Math.min(index, size-1)
+           So it picks the tab that slides into the same position
+  Step 6 → If no tabs remain, sets activeTab to null
+
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — switchToTab(int tabId):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Loops through the list looking for the tab with the matching ID
+  Step 2 → Sets it as activeTab and returns it
+  Step 3 → If not found, prints an error
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — nextTab()  [Ctrl+Tab]:
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Gets the index of the current active tab with indexOf()
+  Step 2 → Calculates (index + 1) % size
+           The % ensures it WRAPS AROUND from the last tab back to the first
+  Step 3 → Sets the result as the new active tab
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — prevTab()  [Ctrl+Shift+Tab]:
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Gets the current index
+  Step 2 → Calculates (index - 1 + size) % size
+           The + size prevents a negative index when wrapping backwards from tab 0
+  Step 3 → Sets the result as the new active tab
+
+
+────────────────────────────────────────────────────────────────────────────────
+PRIVATE METHOD — setActiveTab(int tabId):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → A helper used internally after opening a new tab
+  Step 2 → Loops through the list and sets activeTab by matching ID
+
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — printTabBar():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Iterates through all tabs in the list
+  Step 2 → Prints tab ID, URL, back depth, forward depth for each tab
+  Step 3 → Adds a  ACTIVE  marker next to the currently active tab
+ 
+ 
+================================================================================
+  CLASS 3 — HistoryEntry.java
+================================================================================
+PURPOSE:
+  A simple data-holding class (record) for a single URL's history metadata.
+
+
+────────────────────────────────────────────────────────────────────────────────
+FIELDS:
+────────────────────────────────────────────────────────────────────────────────
+  • url
+    → The full URL string (e.g., "https://www.google.com")
+ 
+  • title
+    → The page title
+ 
+  • visitCount
+    → How many times this URL has been visited (starts at 1)
+ 
+  • lastVisitTime
+    → A LocalDateTime timestamp, updated on each visit
+
+
+────────────────────────────────────────────────────────────────────────────────
+CONSTRUCTOR — HistoryEntry(String url, String title):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Stores the URL and title
+  Step 2 → Sets visitCount = 1 (first visit)
+  Step 3 → Captures LocalDateTime.now() as the first visit timestamp
+
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — recordVisit():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Increments visitCount by 1
+  Step 2 → Updates lastVisitTime to the current moment
+
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — toString():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Formats a readable one-line summary:
+           URL (padded to 40 chars) | visit count | last visit time
+  Step 2 → Used when printing the history panel
+
+
+================================================================================
+  SECTION 9 — JAVA CODE: GlobalBrowserHistory (HashMap + Sorted List)
+================================================================================
+/*
+ * HistoryEntry.java + GlobalBrowserHistory.java
+ *
+ * Models Chrome's global history (Ctrl+H).
+ * Uses:
+ *   - HashMap<String, HistoryEntry> for O(1) URL lookup
+ *   - List<HistoryEntry> kept sorted by timestamp for chronological display
+ *   - Tracks visit counts (same URL visited multiple times)
+ */
+
+import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Comparator;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+
+// ─── HistoryEntry record ───────────────────────────────────────────────────
+
+class HistoryEntry {
+    private final String url;
+    private String title;
+    private int visitCount;
+    private LocalDateTime lastVisitTime;
+
+    public HistoryEntry(String url, String title) {
+        this.url           = url;
+        this.title         = title;
+        this.visitCount    = 1;
+        this.lastVisitTime = LocalDateTime.now();
+    }
+
+    public void recordVisit() {
+        this.visitCount++;
+        this.lastVisitTime = LocalDateTime.now();
+    }
+
+    public String getUrl()                 { return url; }
+    public String getTitle()               { return title; }
+    public int getVisitCount()             { return visitCount; }
+    public LocalDateTime getLastVisitTime(){ return lastVisitTime; }
+
+    @Override
+    public String toString() {
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        return String.format("%-40s | Visits: %2d | Last: %s",
+                url, visitCount, lastVisitTime.format(fmt));
+    }
+}
+
+// ─── GlobalBrowserHistory ──────────────────────────────────────────────────
+
+class GlobalBrowserHistory {
+
+    // O(1) lookup: "Have I been to this URL?"
+    private final HashMap<String, HistoryEntry> urlIndex;
+
+    // Chronological display (sorted descending by last visit time)
+    private final List<HistoryEntry> chronologicalList;
+
+    public GlobalBrowserHistory() {
+        this.urlIndex          = new HashMap<>();
+        this.chronologicalList = new ArrayList<>();
+    }
+
+    /*
+     * Record a visit to a URL (called every time any tab navigates).
+     * Time Complexity: O(log n) for maintaining sort order (or O(n) for re-sort)
+     */
+    public void recordVisit(String url, String title) {
+        if (urlIndex.containsKey(url)) {
+            // URL already in history → increment visit count
+            HistoryEntry entry = urlIndex.get(url);
+            entry.recordVisit();
+        } else {
+            // New URL → create entry and add to both structures
+            HistoryEntry entry = new HistoryEntry(url, title);
+            urlIndex.put(url, entry);
+            chronologicalList.add(entry);
+        }
+        // Keep sorted by most recent (descending)
+        chronologicalList.sort(
+            Comparator.comparing(HistoryEntry::getLastVisitTime).reversed()
+        );
+    }
+
+    /*
+     * Check if a URL has been visited (used for purple link coloring).
+     * Time Complexity: O(1)
+     */
+    public boolean hasVisited(String url) {
+        return urlIndex.containsKey(url);
+    }
+
+    /*
+     * Get visit count for a specific URL.
+     * Time Complexity: O(1)
+     */
+    public int getVisitCount(String url) {
+        HistoryEntry entry = urlIndex.get(url);
+        return (entry != null) ? entry.getVisitCount() : 0;
+    }
+
+    /*
+     * Search history by keyword (like Chrome's history search box).
+     * Time Complexity: O(n)
+     */
+    public List<HistoryEntry> search(String keyword) {
+        List<HistoryEntry> results = new ArrayList<>();
+        for (HistoryEntry entry : chronologicalList) {
+            if (entry.getUrl().contains(keyword) ||
+                entry.getTitle().contains(keyword)) {
+                results.add(entry);
+            }
+        }
+        return results;
+    }
+
+    /*
+     * Delete a URL from history.
+     * Time Complexity: O(n)
+     */
+    public void deleteEntry(String url) {
+        HistoryEntry entry = urlIndex.remove(url);
+        if (entry != null) {
+            chronologicalList.remove(entry);
+            System.out.println("[History] Deleted: " + url);
+        }
+    }
+
+    /*
+     * Clear all history.
+     * Time Complexity: O(1)
+     */
+    public void clearAll() {
+        urlIndex.clear();
+        chronologicalList.clear();
+        System.out.println("[History] All history cleared.");
+    }
+
+    /*
+     * Display history (like Chrome's Ctrl+H panel).
+     */
+    public void printHistory() {
+        System.out.println("\n═══════════════ BROWSER HISTORY (Ctrl+H) ═══════════════");
+        if (chronologicalList.isEmpty()) {
+            System.out.println("  No history.");
+        } else {
+            for (int i = 0; i < chronologicalList.size(); i++) {
+                System.out.printf("  %2d. %s%n", i + 1, chronologicalList.get(i));
+            }
+        }
+        System.out.println("══════════════════════════════════════════════════════════\n");
+    }
+
+    public int getTotalUrlsVisited() { return urlIndex.size(); }
+}
+
+
+Explanation of the GlobalBrowserHistory class:
+PURPOSE:
+  Models Chrome's global history panel (Ctrl+H).
+  Combines a HashMap for fast lookup with a sorted List for chronological display.
+
+────────────────────────────────────────────────────────────────────────────────
+FIELDS:
+────────────────────────────────────────────────────────────────────────────────
+  • urlIndex
+    → HashMap<String, HistoryEntry>
+    → Maps each URL string to its entry
+    → Enables O(1) "have I visited this?" checks
+ 
+  • chronologicalList
+    → List<HistoryEntry>
+    → The same entries kept in time-sorted order for display
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+CONSTRUCTOR — GlobalBrowserHistory():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Initializes both structures as empty
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — recordVisit(String url, String title):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Checks if the URL already exists in urlIndex (O(1) lookup)
+  Step 2 → IF YES:  calls entry.recordVisit()
+                    to increment the count and refresh the timestamp
+  Step 3 → IF NO:   creates a new HistoryEntry
+                    puts it in urlIndex
+                    also adds it to chronologicalList
+  Step 4 → Re-sorts chronologicalList by lastVisitTime descending
+           So the most recently visited URL is always at the top
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — hasVisited(String url):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Calls urlIndex.containsKey(url)
+  Step 2 → Returns true or false in O(1)
+           This is what Chrome uses to decide whether to color a link purple
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — getVisitCount(String url):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Looks up the entry in urlIndex in O(1)
+  Step 2 → Returns visitCount, or 0 if the URL was never visited
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — search(String keyword):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Creates an empty results list
+  Step 2 → Loops through chronologicalList linearly — O(n)
+  Step 3 → Checks if the keyword appears in either the URL or the title
+           (using contains())
+  Step 4 → Adds matching entries to the results list and returns it
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — deleteEntry(String url):
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Removes the entry from urlIndex using remove() — O(1)
+  Step 2 → Also removes the same entry object from chronologicalList — O(n) scan
+  Step 3 → Prints a confirmation message
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — clearAll():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Calls .clear() on both urlIndex and chronologicalList
+  Step 2 → Both structures are wiped in O(1)
+ 
+
+────────────────────────────────────────────────────────────────────────────────
+METHOD — printHistory():
+────────────────────────────────────────────────────────────────────────────────
+  Step 1 → Iterates through chronologicalList (already sorted newest-first)
+  Step 2 → Prints each entry numbered, using HistoryEntry.toString()
+
+
+================================================================================
+  SECTION 10 — JAVA CODE: FULL SIMULATION DRIVER (Main.java)
+================================================================================
+
+/*
+ * Main.java
+ *
+ * Full simulation of opening Chrome, multiple tabs, navigation, and history.
+ * Demonstrates all three data structures working together.
+ */
+
+public class Main {
+
+    public static void main(String[] args) {
+
+        System.out.println("╔══════════════════════════════════════════════════════╗");
+        System.out.println("║     CHROME BROWSER SIMULATION — DATA STRUCTURES      ║");
+        System.out.println("╚══════════════════════════════════════════════════════╝\n");
+
+        // ─── Initialize the browser components ───────────────────────────────
+        TabManager          tabManager = new TabManager();
+        GlobalBrowserHistory history   = new GlobalBrowserHistory();
+
+        // ─── Open Tab 1: General Browsing ─────────────────────────────────────
+        System.out.println(">>> User opens Chrome. First tab loads new tab page.");
+        BrowserTab tab1 = tabManager.openNewTab("chrome://newtab");
+
+        System.out.println("\n>>> Browsing in Tab 1:");
+        tab1.navigate("https://www.google.com");
+        history.recordVisit("https://www.google.com", "Google");
+
+        tab1.navigate("https://www.wikipedia.org");
+        history.recordVisit("https://www.wikipedia.org", "Wikipedia");
+
+        tab1.navigate("https://en.wikipedia.org/wiki/Stack_(data_structure)");
+        history.recordVisit("https://en.wikipedia.org/wiki/Stack_(data_structure)",
+                            "Stack - Wikipedia");
+
+        // ─── Open Tab 2: News ─────────────────────────────────────────────────
+        System.out.println("\n>>> User opens a new Tab (Ctrl+T) for news:");
+        BrowserTab tab2 = tabManager.openNewTab("chrome://newtab");
+
+        tab2.navigate("https://www.bbc.com");
+        history.recordVisit("https://www.bbc.com", "BBC News");
+
+        tab2.navigate("https://www.bbc.com/technology");
+        history.recordVisit("https://www.bbc.com/technology", "BBC Technology");
+
+        tab2.navigate("https://www.bbc.com/technology/ai-article");
+        history.recordVisit("https://www.bbc.com/technology/ai-article", "AI News - BBC");
+
+        // ─── Open Tab 3: Shopping ─────────────────────────────────────────────
+        System.out.println("\n>>> User opens a third Tab for shopping:");
+        BrowserTab tab3 = tabManager.openNewTab("chrome://newtab");
+
+        tab3.navigate("https://www.amazon.com");
+        history.recordVisit("https://www.amazon.com", "Amazon");
+
+        tab3.navigate("https://www.amazon.com/search?q=laptop");
+        history.recordVisit("https://www.amazon.com/search?q=laptop", "Amazon Search");
+
+        // Print tab bar state
+        tabManager.printTabBar();
+
+        // ─── Simulate Back/Forward on Tab 1 ──────────────────────────────────
+        System.out.println(">>> Switching to Tab 1 and pressing Back twice:");
+        tabManager.switchToTab(1);
+        BrowserTab active = tabManager.getActiveTab();
+        active.goBack();
+        active.goBack();
+
+        System.out.println("\n>>> Tab 1 state after going back:");
+        System.out.println("  Back history:    " + active.getBackHistory());
+        System.out.println("  Current URL:     " + active.getCurrentUrl());
+        System.out.println("  Forward history: " + active.getForwardHistory());
+
+        System.out.println("\n>>> Pressing Forward once:");
+        active.goForward();
+
+        System.out.println("\n>>> Navigating to a NEW site (destroys forward history):");
+        active.navigate("https://www.github.com");
+        history.recordVisit("https://www.github.com", "GitHub");
+        System.out.println("  Forward history after new nav: " + active.getForwardHistory());
+        System.out.println("  (Forward stack is now EMPTY — new branch of history)");
+
+        // ─── Tab Cycling ──────────────────────────────────────────────────────
+        System.out.println("\n>>> Ctrl+Tab cycling through tabs:");
+        tabManager.nextTab();
+        tabManager.nextTab();
+        tabManager.nextTab(); // Wraps around back to first tab
+
+        // ─── Revisiting a URL (increments visit count) ───────────────────────
+        System.out.println("\n>>> User revisits Google (visit count should increase):");
+        tab2.navigate("https://www.google.com");
+        history.recordVisit("https://www.google.com", "Google");
+
+        System.out.println("  Visit count for google.com: " +
+                history.getVisitCount("https://www.google.com"));
+
+        // ─── History search ───────────────────────────────────────────────────
+        System.out.println("\n>>> Searching history for 'bbc':");
+        List<HistoryEntry> bbcResults = history.search("bbc");
+        for (HistoryEntry e : bbcResults) {
+            System.out.println("  Found: " + e.getUrl());
+        }
+
+        // ─── Visited link check (purple links) ───────────────────────────────
+        System.out.println("\n>>> Checking visited links (for purple link coloring):");
+        System.out.println("  amazon.com visited? " +
+                history.hasVisited("https://www.amazon.com"));
+        System.out.println("  reddit.com visited?  " +
+                history.hasVisited("https://www.reddit.com"));
+
+        // ─── Close a tab ──────────────────────────────────────────────────────
+        System.out.println("\n>>> Closing Tab 2:");
+        tabManager.closeTab(2);
+        tabManager.printTabBar();
+
+        // ─── Print full global history ────────────────────────────────────────
+        history.printHistory();
+
+        System.out.println("Simulation complete.");
+        System.out.println("Total unique URLs visited: " +
+                history.getTotalUrlsVisited());
+    }
+}
+
+Explanation of the Main class:
+PURPOSE:
+  Ties all three classes together and simulates a real Chrome browsing session.
+ 
+────────────────────────────────────────────────────────────────────────────────
+STEP-BY-STEP EXECUTION FLOW:
+────────────────────────────────────────────────────────────────────────────────
+ 
+  Step  1 → Creates one TabManager and one GlobalBrowserHistory instance
+ 
+  Step  2 → Opens Tab 1 via openNewTab() and browses:
+              Google → Wikipedia → Stack article
+            Each navigate() call is mirrored by a recordVisit() in history
+ 
+  Step  3 → Opens Tab 2 and browses:
+              BBC home → Technology section → AI article
+ 
+  Step  4 → Opens Tab 3 and browses:
+              Amazon home → search results
+ 
+  Step  5 → Calls printTabBar() to show the state of all three tabs
+ 
+  Step  6 → Switches to Tab 1 and presses Back TWICE
+            Demonstrates the back stack popping
+            Prints the resulting back and forward history lists
+ 
+  Step  7 → Presses Forward ONCE
+            Demonstrates popping from the forward stack
+ 
+  Step  8 → Navigates to a NEW URL (GitHub)
+            Demonstrates the forward stack being CLEARED
+ 
+  Step  9 → Cycles tabs THREE times with nextTab()
+            Wraps back around to the start
+ 
+  Step 10 → Revisits Google from Tab 2
+            Demonstrates visitCount incrementing from 1 to 2
+ 
+  Step 11 → Searches history for the keyword "bbc"
+            Demonstrates the linear keyword scan returning matching entries
+ 
+  Step 12 → Checks visited links for:
+              amazon.com  → true
+              reddit.com  → false
+            Demonstrates the O(1) hasVisited() HashMap lookup
+ 
+  Step 13 → Closes Tab 2
+            Demonstrates auto-switching to the nearest remaining tab
+ 
+  Step 14 → Prints the final global history panel
+            Prints the total unique URL count
+
+  Step 15 → Simulation complete
+
+
+
+================================================================================
+  HOW THE THREE CLASSES CONNECT
+================================================================================
+ 
+  Main.java
+    |
+    |---- TabManager             <-- manages the LIST of tabs
+    |         |
+    |         +---- BrowserTab   <-- each tab has its own TWO STACKS
+    |                   |
+    |                   +---- backStack    (Deque / Stack)
+    |                   +---- forwardStack (Deque / Stack)
+    |
+    +---- GlobalBrowserHistory   <-- shared across ALL tabs
+              |
+              +---- HashMap      <-- O(1) URL lookup
+              +---- List sorted  <-- chronological display
+ 
+
+  IMPORTANT DESIGN DECISION:
+  ─────────────────────────────
+  Every time any tab calls navigate(), Main also calls history.recordVisit().
+  The two systems are deliberately kept SEPARATE — just as Chrome's per-tab navigation state and global history are two independent subsystems.
+ 
+  Per-tab stacks  → store WHERE YOU ARE within one tab's journey
+  Global history  → stores EVERY URL ever visited across ALL tabs and sessions
+
+
+
+================================================================================
+  SECTION 11 — TIME & SPACE COMPLEXITY ANALYSIS
+================================================================================
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ PER-TAB NAVIGATION (Stack)                                              │
+  ├──────────────────────────┬──────────────────┬────────────────────────── ┤
+  │ Operation                │ Time Complexity  │ Space Complexity          │
+  ├──────────────────────────┼──────────────────┼────────────────────────── ┤
+  │ navigate(url)            │ O(1)             │ O(1) per call             │
+  │ goBack()                 │ O(1)             │ O(1) per call             │
+  │ goForward()              │ O(1)             │ O(1) per call             │
+  │ getBackHistory()         │ O(n)             │ O(n)                      │
+  │ Space (total stack)      │ —                │ O(n) where n = # of pages │
+  └──────────────────────────┴──────────────────┴────────────────────────── ┘
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ TAB MANAGER (LinkedList)                                                │
+  ├──────────────────────────┬──────────────────┬────────────────────────── ┤
+  │ Operation                │ Time Complexity  │ Notes                     │
+  ├──────────────────────────┼──────────────────┼────────────────────────── ┤
+  │ openNewTab()             │ O(n)             │ n = tab count (find index)│
+  │ closeTab()               │ O(n)             │ Linear search by tabId    │
+  │ switchToTab()            │ O(n)             │ Linear search             │
+  │ nextTab() / prevTab()    │ O(n)             │ indexOf call              │
+  │ Space                    │ —                │ O(T) where T = open tabs  │
+  └──────────────────────────┴──────────────────┴────────────────────────── ┘
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ GLOBAL HISTORY (HashMap + List)                                         │
+  ├──────────────────────────┬──────────────────┬────────────────────────── ┤
+  │ Operation                │ Time Complexity  │ Notes                     │
+  ├──────────────────────────┼──────────────────┼────────────────────────── ┤
+  │ recordVisit()            │ O(n log n)       │ Due to re-sort            │
+  │ hasVisited()             │ O(1)             │ HashMap lookup            │
+  │ getVisitCount()          │ O(1)             │ HashMap lookup            │
+  │ search()                 │ O(n)             │ Linear scan               │
+  │ deleteEntry()            │ O(n)             │ List remove is O(n)       │
+  │ clearAll()               │ O(1)             │ Just clear both structures│
+  │ Space                    │ —                │ O(H) where H = unique URLs│
+  └──────────────────────────┴──────────────────┴────────────────────────── ┘
+
+
+================================================================================
+  SECTION 12 — VISUAL DIAGRAMS (TEXT-BASED)
+================================================================================
+
+DIAGRAM 1: Stack State During Navigation
+──────────────────────────────────────────
+
+  User visits: A → B → C → D
+  Then presses: Back → Back
+
+                         BACK STACK          FORWARD STACK
+  After visit A:         []                  []
+                         current = A
+
+  After visit B:         [A]                 []
+                         current = B
+                              ↑ push A
+
+  After visit C:         [A, B]              []
+                         current = C
+
+  After visit D:         [A, B, C]           []
+                         current = D
+
+  After BACK:            [A, B]              [D]
+                         current = C
+                              ↓ pop C               ↑ push D
+
+  After BACK again:      [A]                 [D, C]
+                         current = B
+
+  If user now visits E:  [A, B]              []   ← CLEARED!
+                         current = E
+
+
+DIAGRAM 2: Multiple Tabs as a Linked List
+──────────────────────────────────────────
+
+  TabManager's LinkedList<BrowserTab>:
+
+   HEAD
+    │
+    ▼
+  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐
+  │  Tab 1       │◄──►│  Tab 2       │◄──►│  Tab 3       │
+  │  google.com  │    │  bbc.com     │    │  amazon.com  │
+  │  backDepth=1 │    │  backDepth=2 │    │  backDepth=1 │
+  └──────────────┘    └──────────────┘    └──────────────┘
+         ▲
+     ACTIVE TAB
+
+  Close Tab 2 → O(1) pointer update in linked list
+  ┌──────────────┐    ┌──────────────┐
+  │  Tab 1       │◄──►│  Tab 3       │
+  │  google.com  │    │  amazon.com  │
+  └──────────────┘    └──────────────┘
+
+
+DIAGRAM 3: Global History — HashMap + List
+───────────────────────────────────────────
+
+  HashMap<String, HistoryEntry>          Sorted Chronological List
+  ─────────────────────────────          ──────────────────────────
+  "google.com"   → Entry{visits:3}       [0] amazon.com (12:45)
+  "wikipedia.org"→ Entry{visits:1}       [1] bbc.com    (12:30)
+  "bbc.com"      → Entry{visits:2}  ──►  [2] google.com (12:20)
+  "amazon.com"   → Entry{visits:1}       [3] wikipedia  (12:10)
+                                         [4] google.com (sorted by last visit)
+
+  Fast lookup (O(1)):    urlIndex.get("google.com")  → Entry
+  Chronological view:    chronologicalList[0]         → most recent
+
+
+  WHY THIS DESIGN IS ELEGANT:
+  ────────────────────────────
+  - Each data structure is chosen to match its access pattern.
+  - Stacks give O(1) back/forward — the most common user operation.
+  - LinkedList gives O(1) tab add/close — also very frequent.
+  - HashMap gives O(1) URL lookup — critical for rendering millions of links.
+  - The three layers are loosely coupled — tabs don't need to know about global
+    history, and global history doesn't need to manage back/forward state.
+
+  THIS PATTERN IS USED IN:
+  ─────────────────────────
+  - All major browsers: Firefox, Safari, Edge (same Stack + List design)
+  - Code editors: VS Code's "Go Back/Forward" in file navigation
+  - File managers: Windows Explorer's back/forward buttons
+  - Mobile apps: Android/iOS navigation stacks
+  - Virtual DOM: React Router, React Navigation
+  - Text editors: Undo/Redo functionality (also two stacks!)

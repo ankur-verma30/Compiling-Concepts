@@ -1,0 +1,1200 @@
+========================================================================================================
+   LARGE-SCALE VIDEO STREAMING ARCHITECTURE
+   Why 1 Million Concurrent Viewers Don't Crash a Server (YouTube, Netflix, Instagram — Under the Hood)
+========================================================================================================
+
+================================================================================
+ 1. THE PROBLEM — WHY A SINGLE SERVER WOULD CRASH
+================================================================================
+
+A typical commodity server can handle:
+  - ~10,000–50,000 HTTP connections simultaneously
+  - ~1–10 Gbps of network throughput
+  - ~16–64 GB of RAM
+  - Limited CPU cycles for concurrent operations
+
+Now consider 1,000,000 users all streaming the same video at 1080p:
+  - 1080p stream = ~4 Mbps per user
+  - Total bandwidth needed = 4,000,000 Mbps = 4,000 Gbps = 4 Tbps
+  - A single server at 10 Gbps = 0.25% of what's required
+
+Even ignoring bandwidth, the server must:
+  - Handle 1M TCP connections
+  - Read the video file from disk 1M times (or cache it in RAM — which it can't, 
+    as even a 1GB video needs 1 petabyte of RAM for 1M users)
+  - Respond to HTTP range requests and heartbeats constantly
+
+VERDICT: A single server physically cannot serve 1M concurrent viewers.
+The solution is DISTRIBUTION across hundreds or thousands of machines worldwide.
+
+================================================================================
+ 2. THE SOLUTION OVERVIEW — LAYERS OF SCALE
+================================================================================
+
+The system is split into multiple independent layers, each solving a specific 
+bottleneck:
+
+  Layer 1: Upload & Ingestion        → Accept the video from uploader
+  Layer 2: Transcoding Pipeline      → Convert to multiple formats/resolutions
+  Layer 3: Storage                   → Distributed Object Storage (S3-like)
+  Layer 4: CDN Edge Nodes            → Serve content from nearest server
+  Layer 5: Load Balancers            → Distribute API/metadata requests
+  Layer 6: Application Servers       → Handle business logic
+  Layer 7: Caching Layer             → Redis/Memcached for hot data
+  Layer 8: Database Layer            → Sharded DBs for metadata
+  Layer 9: Message Queues            → Async event processing
+  Layer 10: Auto-Scaling             → Spin up new servers dynamically
+
+Each layer scales INDEPENDENTLY.
+
+================================================================================
+ 3. VIDEO UPLOAD PIPELINE
+================================================================================
+
+When a user uploads a video:
+
+  [User Device]
+       ↓
+  [Upload Service — Multipart/Resumable Upload]
+       ↓
+  [Raw Video Store — Object Storage (e.g., AWS S3)]
+       ↓
+  [Message Queue (Kafka/SQS) — "New Video Uploaded" Event]
+       ↓
+  [Transcoding Workers — Consume Event, Begin Processing]
+
+Key design decisions:
+  - Resumable uploads: Video files are large. If connection drops at 90%, 
+    the user should not restart from 0. Protocols like Google's Resumable 
+    Upload API or TUS protocol allow byte-range resumption.
+
+  - Chunked uploads: Video is split into chunks (e.g., 5MB each), uploaded 
+    in parallel, then reassembled server-side — this maximizes bandwidth usage.
+
+  - Upload URL pre-signing: The backend generates a pre-signed URL pointing 
+    directly to object storage (like S3). The video bytes go directly to 
+    storage, bypassing the application server — reducing bottleneck.
+
+    Flow: Client → API Server (get pre-signed URL) → S3 (upload directly)
+
+================================================================================
+ 4. TRANSCODING & ADAPTIVE BITRATE STREAMING (ABR)
+================================================================================
+
+A user uploads a single raw file (e.g., 4K MOV at 50 Mbps).
+The platform must serve it to users on:
+  - 4K TV (50 Mbps connection)
+  - Desktop (8 Mbps connection)
+  - Mobile on WiFi (4 Mbps connection)
+  - Mobile on 3G (0.5 Mbps connection)
+
+TRANSCODING creates multiple renditions:
+  ┌─────────────────────────────────────────────────┐
+  │ Resolution    │ Bitrate    │ Codec               │
+  ├───────────────┼────────────┼─────────────────────┤
+  │ 2160p (4K)    │ 15–50 Mbps │ H.265 / AV1         │
+  │ 1080p (FHD)   │ 4–8 Mbps   │ H.264 / H.265       │
+  │ 720p (HD)     │ 2–4 Mbps   │ H.264               │
+  │ 480p (SD)     │ 0.5–1 Mbps │ H.264               │
+  │ 360p          │ 0.3–0.5Mbps│ H.264               │
+  │ 240p          │ 0.2 Mbps   │ H.264               │
+  └─────────────────────────────────────────────────┘
+
+SEGMENTATION splits each rendition into small chunks (2–10 seconds each).
+These chunks are independent files stored on CDN.
+
+ADAPTIVE BITRATE STREAMING (ABR):
+  - The player downloads a manifest file (e.g., .m3u8 for HLS, .mpd for DASH)
+  - The manifest lists all available renditions and their segment URLs
+  - The player measures download speed every few seconds
+  - If bandwidth drops, it switches to a lower rendition seamlessly
+  - This is why Netflix buffering becomes blurry then sharpens — it's ABR in action
+
+HLS (HTTP Live Streaming) — Apple's protocol, used by YouTube, Instagram:
+  master.m3u8 (master playlist)
+    ├── 1080p.m3u8 → segment001.ts, segment002.ts, ...
+    ├── 720p.m3u8  → segment001.ts, segment002.ts, ...
+    └── 360p.m3u8  → segment001.ts, segment002.ts, ...
+
+MPEG-DASH — Netflix's choice, more flexible, codec-agnostic.
+
+WHY THIS HELPS SCALE:
+  - Each segment is a small static file (~500KB–5MB)
+  - CDN edge nodes cache these static files perfectly
+  - Millions of users downloading the same static segments hit CDN cache — 
+    NOT the origin server
+
+================================================================================
+ 5. CONTENT DELIVERY NETWORKS (CDN)
+================================================================================
+
+A CDN is a globally distributed network of servers (called Edge Nodes or 
+Points of Presence — PoPs) that cache and serve static content close to users.
+
+HOW IT WORKS:
+
+  1. A video's segments are stored in Origin Storage (e.g., AWS S3, GCS)
+  2. When a CDN edge node receives a request for a segment it hasn't seen:
+       → It fetches from the origin (cache MISS), stores it locally
+  3. Subsequent requests for the same segment:
+       → Served directly from edge node (cache HIT) — no origin round trip
+
+CDN Geographic Distribution:
+  ┌───────────────────────────────────────────────┐
+  │ Mumbai user   → CDN PoP in Mumbai   (~5ms)    │
+  │ London user   → CDN PoP in London   (~3ms)    │
+  │ New York user → CDN PoP in New York (~2ms)    │
+  │ Without CDN   → Origin in US        (~200ms)  │
+  └───────────────────────────────────────────────┘
+
+CDN providers: Cloudflare, Akamai, AWS CloudFront, Fastly, Google Cloud CDN.
+Netflix built their own CDN called Open Connect with 17,000+ servers worldwide.
+
+CACHE HIT RATIO is crucial:
+  - If 1M users all watch the same video → same segments → CDN hit ratio ~99.9%
+  - Origin server only handles the very first request per edge per segment
+  - Origin effectively handles ~1000 requests instead of 1,000,000,000
+
+CACHE EVICTION:
+  - CDN uses LRU (Least Recently Used) to evict old content
+  - Popular videos stay cached indefinitely
+  - Long-tail videos (rarely watched) are evicted and re-fetched on demand
+
+================================================================================
+ 6. LOAD BALANCING
+================================================================================
+
+Load balancers sit in front of application server clusters, distributing 
+incoming traffic evenly so no single server is overwhelmed.
+
+TYPES OF LOAD BALANCERS:
+
+  Layer 4 (Transport Layer):
+    - Routes based on IP address and TCP/UDP port
+    - Very fast, no content inspection
+    - Example: AWS NLB (Network Load Balancer)
+
+  Layer 7 (Application Layer):
+    - Routes based on HTTP headers, URL, cookies, content
+    - Can route /api/upload → Upload Service
+    - Can route /api/stream → Streaming Service
+    - Can route /api/search → Search Service
+    - Example: NGINX, AWS ALB, HAProxy
+
+LOAD BALANCING ALGORITHMS:
+
+  1. Round Robin:
+     Request 1 → Server A
+     Request 2 → Server B
+     Request 3 → Server C
+     Request 4 → Server A (cycles back)
+
+  2. Weighted Round Robin:
+     Server A (high spec) gets 50% of traffic
+     Server B (low spec) gets 25% of traffic
+     Server C (low spec) gets 25% of traffic
+
+  3. Least Connections:
+     Route to server with fewest active connections
+     Best for long-lived connections (e.g., streaming sessions)
+
+  4. IP Hash:
+     Same user IP always goes to same server
+     Useful for sticky sessions (user-specific state)
+
+  5. Consistent Hashing:
+     Used heavily in CDN/Cache routing
+     Minimizes cache invalidation when nodes are added/removed
+
+HEALTH CHECKS:
+  Load balancers continuously ping servers (e.g., every 5 seconds)
+  If a server fails 3 consecutive health checks → removed from rotation
+  When it recovers → added back automatically
+
+================================================================================
+ 7. CACHING STRATEGY
+================================================================================
+
+Multiple layers of caching work together:
+
+  ┌───────────────────────────────────────────────────────────────┐
+  │  Browser Cache    → Caches segment files locally (minutes)    │
+  │  CDN Cache        → Caches segments at edge (hours/days)      │
+  │  Application Cache → Redis/Memcached (seconds/minutes)        │
+  │  Database Cache   → Query result cache (seconds)              │
+  └───────────────────────────────────────────────────────────────┘
+
+REDIS for Application Caching:
+  Stores hot data in memory for microsecond access.
+
+  What gets cached in Redis?
+    - Video metadata (title, description, duration, upload date)
+    - View counts (approximate, updated periodically)
+    - User session tokens
+    - Trending video lists
+    - Comment counts
+    - Like/dislike counts (aggregated)
+
+  Example: Video metadata lookup
+    Without cache: API → DB query (~10ms per query × 1M requests = 10,000s of DB time)
+    With cache: API → Redis (~0.1ms) → cache hit 99% of the time
+
+  Cache-aside pattern:
+    1. Check Redis for key
+    2. If found (HIT) → return immediately
+    3. If not found (MISS) → query DB → store in Redis with TTL → return
+
+  Cache Invalidation (hardest problem in CS):
+    - TTL (Time To Live): cache expires automatically after N seconds
+    - Write-through: update cache simultaneously when DB is updated
+    - Write-behind: update cache first, async DB write later
+
+VIEW COUNT APPROXIMATION:
+  Real-time exact view counts for viral videos are NOT updated on every view.
+  Instead:
+    1. Each view increments a counter in Redis (atomic INCR operation)
+    2. A background job periodically flushes Redis counters → DB
+    3. Displayed count may lag by seconds or minutes — nobody notices
+
+================================================================================
+ 8. DATABASE ARCHITECTURE (SHARDING & REPLICATION)
+================================================================================
+
+A single relational database cannot handle 1M concurrent reads/writes.
+
+DATA TYPES AND THEIR STORAGE:
+
+  Video Metadata (structured) → Relational DB (PostgreSQL / MySQL)
+    - video_id, title, uploader_id, duration, upload_timestamp, status
+
+  Video Binary Data (unstructured) → Object Storage (AWS S3 / GCS)
+    - Actual video segments, thumbnails
+
+  User Data → Relational DB
+    - user_id, username, email, subscription_tier
+
+  View History / Watch Events → Time-Series DB or Data Warehouse
+    - user_id, video_id, timestamp, duration_watched, device_type
+
+  Comments → NoSQL (Cassandra) or Relational with sharding
+    - Optimized for high write throughput
+
+  Search Index → Elasticsearch
+    - Full-text search on video titles, descriptions, tags
+
+DATABASE REPLICATION:
+  One Primary (write) → Multiple Replicas (read)
+
+  Write operations (new video, comment, like) → Primary DB
+  Read operations (fetch metadata, search) → Replica DB(s)
+
+  For 1M concurrent viewers mostly reading metadata:
+    - Route 99% of reads to replicas
+    - Primary only handles writes
+    - Reduces primary load by ~100x
+
+DATABASE SHARDING (Horizontal Partitioning):
+  Split data across multiple DB instances by a shard key.
+
+  Example: Shard by video_id
+    Shard 1: video_id 0–9,999,999
+    Shard 2: video_id 10M–19,999,999
+    Shard 3: video_id 20M–29,999,999
+
+  Each shard is an independent DB with its own primary + replicas.
+  Query for video_id = 15,234,100 → routes to Shard 2 only.
+
+  Consistent Hashing for shard routing prevents thundering herd when 
+  shards are added or removed.
+
+================================================================================
+ 9. MESSAGE QUEUES & ASYNC PROCESSING
+================================================================================
+
+When a video is uploaded, many things need to happen — but not all need to 
+happen synchronously (blocking the user's request):
+
+  SYNCHRONOUS (user must wait):
+    - Store raw video to S3
+    - Return upload confirmation to user
+
+  ASYNCHRONOUS (happens in background via message queue):
+    - Transcode video to all resolutions
+    - Extract thumbnail frames
+    - Run content moderation (NSFW, copyright detection)
+    - Send notification emails
+    - Update search index
+    - Notify subscribers
+    - Generate preview GIFs
+
+MESSAGE QUEUE FLOW:
+
+  [Upload Service] → publishes event → [Kafka / RabbitMQ / SQS]
+                                              ↓
+              ┌─────────────────────────────────────────────┐
+              │ Consumer Group 1: Transcoding Workers       │
+              │ Consumer Group 2: Thumbnail Generator       │
+              │ Consumer Group 3: Content Moderation        │
+              │ Consumer Group 4: Search Indexer            │
+              │ Consumer Group 5: Notification Service      │
+              └─────────────────────────────────────────────┘
+
+WHY THIS MATTERS FOR SCALE:
+  - If the transcoding service is overloaded, events queue up — they don't 
+    fail. Transcoding workers auto-scale based on queue depth.
+  - Services are decoupled. The upload service doesn't care what happens 
+    after publishing the event.
+  - Backpressure is handled naturally — the queue absorbs spikes.
+
+Apache Kafka specifics:
+  - Topics are partitioned (e.g., 100 partitions for "video.uploaded")
+  - 100 consumer workers process in parallel
+  - Each partition is replicated 3x across brokers for durability
+  - Messages are retained for 7 days — can replay if a consumer fails
+
+================================================================================
+10. AUTO-SCALING
+================================================================================
+
+Traffic is not constant — a viral video causes sudden spikes.
+Auto-scaling adds or removes server instances dynamically.
+
+HORIZONTAL SCALING (Scale Out/In):
+  Add more identical server instances during spikes.
+  Remove them when traffic drops (save cost).
+
+  Trigger metrics:
+    - CPU utilization > 70% → add instances
+    - CPU utilization < 30% → remove instances
+    - Request queue depth > 1000 → add instances
+    - Network bandwidth saturation → add instances
+
+KUBERNETES (K8s) — Container Orchestration:
+  YouTube, Netflix, Instagram all run on container platforms.
+
+  HPA (Horizontal Pod Autoscaler):
+    - Monitors CPU/memory/custom metrics
+    - Automatically adds pods when threshold is crossed
+    - Removes pods when load decreases
+
+  Example config (conceptual):
+    minReplicas: 3
+    maxReplicas: 100
+    targetCPUUtilizationPercentage: 60
+
+  When a video goes viral:
+    t=0s  : 3 streaming service pods handle normal load
+    t=30s : CPU spikes to 90%, HPA triggers scale-out
+    t=90s : New pods start, traffic redistributed
+    t=120s: 50 pods handling 1M streams, CPU back to 60%
+
+CLOUD AUTO-SCALING (AWS EC2 Auto Scaling Groups):
+  - Define min/max/desired instance counts
+  - Define scaling policies (step scaling, target tracking)
+  - Launch templates define instance type, AMI, startup scripts
+
+PRE-WARMING:
+  For predictable events (Super Bowl, product launches):
+    Pre-scale to anticipated capacity BEFORE the event
+    Avoids cold-start latency during the spike
+
+================================================================================
+11. MICROSERVICES ARCHITECTURE
+================================================================================
+
+A monolithic "VideoApp" would become a bottleneck. Instead, platforms split 
+into specialized microservices, each independently deployable and scalable.
+
+Core Services:
+  ┌──────────────────────────────────────────────────────────────┐
+  │ Service              │ Responsibility                        │
+  ├──────────────────────┼───────────────────────────────────────┤
+  │ Upload Service       │ Accept raw video uploads              │
+  │ Transcoding Service  │ Convert to multiple formats           │
+  │ Streaming Service    │ Serve video segments, manifests       │
+  │ Metadata Service     │ CRUD for video info                   │
+  │ User Service         │ Authentication, profiles              │
+  │ Recommendation Svc   │ Suggest next videos (ML-based)        │
+  │ Search Service       │ Full-text video search                │
+  │ Comment Service      │ CRUD for comments                     │
+  │ Notification Service │ Email, push notifications             │
+  │ Analytics Service    │ View tracking, engagement metrics     │
+  │ CDN Coordinator      │ Manage CDN cache purging/warming      │
+  └──────────────────────┴───────────────────────────────────────┘
+
+Benefits:
+  - Transcoding Service can be scaled to 500 instances independently
+  - Metadata Service stays at 10 instances (lower load)
+  - A bug in Comments doesn't crash Streaming
+
+API Gateway:
+  All external requests enter through a single API Gateway which:
+    - Authenticates requests (JWT validation)
+    - Rate limits (prevents DDoS)
+    - Routes to appropriate microservice
+    - Handles SSL termination
+    - Logs and monitors all traffic
+
+================================================================================
+12. FAULT TOLERANCE & RESILIENCE
+================================================================================
+
+With 1000+ servers, failures are GUARANTEED. The system must handle them 
+gracefully.
+
+CIRCUIT BREAKER PATTERN:
+  If a downstream service is failing, stop calling it temporarily.
+    CLOSED: requests flow normally
+    OPEN: requests fail fast without hitting the broken service
+    HALF-OPEN: after cooldown, try one request to see if recovered
+
+RETRY WITH EXPONENTIAL BACKOFF:
+  Failed request → wait 1s → retry
+  Failed again   → wait 2s → retry
+  Failed again   → wait 4s → retry
+  Failed again   → wait 8s → retry
+  (prevents thundering herd on recovering service)
+
+BULKHEAD PATTERN:
+  Isolate resources between services so one failure doesn't cascade.
+  Like watertight compartments in a ship — one flooding doesn't sink all.
+
+GRACEFUL DEGRADATION:
+  If Recommendation Service is down:
+    → Show generic trending videos instead of personalized suggestions
+    → User sees a slightly worse experience, but the platform still works
+
+  If Comment Service is down:
+    → Video still plays normally
+    → Comments section shows "temporarily unavailable"
+
+GEOGRAPHIC REDUNDANCY:
+  Run the entire stack in multiple data centers / AWS regions.
+  If us-east-1 has an outage → us-west-2 takes over.
+  DNS failover or Anycast routing redirects traffic automatically.
+
+DATA REPLICATION ACROSS REGIONS:
+  Video segments replicated across: US-East, Europe, Asia-Pacific, etc.
+  Database replicated via async replication to secondary regions.
+
+================================================================================
+13. JAVA CODE EXAMPLES
+================================================================================
+
+──────────────────────────────────────────────────────────────────────────────
+EXAMPLE 1: Video Upload Controller with Multipart & Pre-Signed URL Logic
+──────────────────────────────────────────────────────────────────────────────
+
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+import java.util.UUID;
+import java.util.Map;
+import java.util.HashMap;
+
+@RestController
+@RequestMapping("/api/v1/videos")
+public class VideoUploadController {
+
+    private final StorageService storageService;
+    private final MessageQueueService mqService;
+    private final VideoMetadataRepository metadataRepo;
+
+    public VideoUploadController(StorageService storageService,
+                                  MessageQueueService mqService,
+                                  VideoMetadataRepository metadataRepo) {
+        this.storageService = storageService;
+        this.mqService = mqService;
+        this.metadataRepo = metadataRepo;
+    }
+
+    // Step 1: Client requests an upload URL (avoids streaming bytes through API server)
+    @PostMapping("/initiate-upload")
+    public Map<String, String> initiateUpload(
+            @RequestParam String fileName,
+            @RequestParam String contentType,
+            @RequestHeader("Authorization") String token) {
+
+        String userId = AuthUtil.extractUserId(token);
+        String videoId = UUID.randomUUID().toString();
+        String objectKey = "raw/" + userId + "/" + videoId + "/" + fileName;
+
+        // Generate a pre-signed URL — client uploads directly to S3
+        String uploadUrl = storageService.generatePresignedUploadUrl(objectKey, contentType);
+
+        // Save initial metadata
+        VideoMetadata metadata = new VideoMetadata(videoId, userId, fileName, "PENDING_UPLOAD");
+        metadataRepo.save(metadata);
+
+        Map<String, String> response = new HashMap<>();
+        response.put("videoId", videoId);
+        response.put("uploadUrl", uploadUrl);
+        response.put("objectKey", objectKey);
+        return response;
+    }
+
+    // Step 2: Client calls this AFTER upload completes
+    @PostMapping("/{videoId}/complete-upload")
+    public Map<String, String> completeUpload(
+            @PathVariable String videoId,
+            @RequestBody Map<String, String> body) {
+
+        String objectKey = body.get("objectKey");
+
+        // Verify object actually exists in storage
+        if (!storageService.objectExists(objectKey)) {
+            throw new IllegalStateException("Upload not found in storage: " + objectKey);
+        }
+
+        // Update metadata status
+        metadataRepo.updateStatus(videoId, "UPLOADED");
+
+        // Publish event to trigger async transcoding pipeline
+        VideoUploadedEvent event = new VideoUploadedEvent(videoId, objectKey);
+        mqService.publish("video.uploaded", event);
+
+        Map<String, String> response = new HashMap<>();
+        response.put("videoId", videoId);
+        response.put("status", "PROCESSING");
+        response.put("message", "Video received. Transcoding in progress...");
+        return response;
+    }
+}
+
+
+──────────────────────────────────────────────────────────────────────────────
+EXAMPLE 2: Kafka Producer — Publishing Upload Events
+──────────────────────────────────────────────────────────────────────────────
+
+import org.apache.kafka.clients.producer.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Properties;
+
+public class KafkaMessageQueueService implements MessageQueueService {
+
+    private final KafkaProducer<String, String> producer;
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    public KafkaMessageQueueService() {
+        Properties props = new Properties();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, "kafka-broker-1:9092,kafka-broker-2:9092");
+        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG,
+                  "org.apache.kafka.common.serialization.StringSerializer");
+        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG,
+                  "org.apache.kafka.common.serialization.StringSerializer");
+        // Ensure messages are not lost (all replicas must acknowledge)
+        props.put(ProducerConfig.ACKS_CONFIG, "all");
+        props.put(ProducerConfig.RETRIES_CONFIG, 3);
+        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true");
+        this.producer = new KafkaProducer<>(props);
+    }
+
+    @Override
+    public void publish(String topic, Object event) {
+        try {
+            String payload = objectMapper.writeValueAsString(event);
+            ProducerRecord<String, String> record = new ProducerRecord<>(topic, payload);
+            producer.send(record, (metadata, exception) -> {
+                if (exception != null) {
+                    System.err.println("Failed to publish event: " + exception.getMessage());
+                } else {
+                    System.out.println("Event published to " + topic +
+                        " partition=" + metadata.partition() +
+                        " offset=" + metadata.offset());
+                }
+            });
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to serialize/publish event", e);
+        }
+    }
+}
+
+
+──────────────────────────────────────────────────────────────────────────────
+EXAMPLE 3: Kafka Consumer — Transcoding Worker
+──────────────────────────────────────────────────────────────────────────────
+
+import org.apache.kafka.clients.consumer.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Duration;
+import java.util.*;
+
+public class TranscodingWorker implements Runnable {
+
+    private final KafkaConsumer<String, String> consumer;
+    private final TranscodingService transcodingService;
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    public TranscodingWorker(TranscodingService transcodingService) {
+        this.transcodingService = transcodingService;
+
+        Properties props = new Properties();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, "kafka-broker-1:9092");
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, "transcoding-workers");
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG,
+                  "org.apache.kafka.common.serialization.StringDeserializer");
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG,
+                  "org.apache.kafka.common.serialization.StringDeserializer");
+        // Manual commit ensures we don't lose events if worker crashes mid-transcode
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "1"); // Process one video at a time
+
+        this.consumer = new KafkaConsumer<>(props);
+        this.consumer.subscribe(Collections.singletonList("video.uploaded"));
+    }
+
+    @Override
+    public void run() {
+        System.out.println("Transcoding worker started...");
+        while (true) {
+            ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(1000));
+            for (ConsumerRecord<String, String> record : records) {
+                try {
+                    VideoUploadedEvent event = objectMapper.readValue(
+                        record.value(), VideoUploadedEvent.class);
+
+                    System.out.println("Processing video: " + event.getVideoId());
+
+                    // Transcode to all required formats
+                    transcodingService.transcode(event.getVideoId(), event.getObjectKey(),
+                        List.of("2160p", "1080p", "720p", "480p", "360p", "240p"));
+
+                    // Only commit offset AFTER successful processing
+                    consumer.commitSync();
+                    System.out.println("Transcoding complete for: " + event.getVideoId());
+
+                } catch (Exception e) {
+                    System.err.println("Transcoding failed: " + e.getMessage());
+                    // Do NOT commit — Kafka will redeliver the message to another worker
+                    // In production: send to dead-letter-queue after N retries
+                }
+            }
+        }
+    }
+}
+
+
+──────────────────────────────────────────────────────────────────────────────
+EXAMPLE 4: Redis Caching Service
+──────────────────────────────────────────────────────────────────────────────
+
+import redis.clients.jedis.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Optional;
+
+public class RedisCacheService {
+
+    private final JedisPool jedisPool;
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    // Default TTL: 10 minutes for video metadata
+    private static final int DEFAULT_TTL_SECONDS = 600;
+
+    public RedisCacheService(String redisHost, int redisPort) {
+        JedisPoolConfig poolConfig = new JedisPoolConfig();
+        poolConfig.setMaxTotal(128);       // Max 128 connections in pool
+        poolConfig.setMaxIdle(32);
+        poolConfig.setMinIdle(8);
+        this.jedisPool = new JedisPool(poolConfig, redisHost, redisPort);
+    }
+
+    /**
+     * Cache-aside pattern: get from cache, fallback to DB supplier if miss.
+     */
+    public <T> T getOrLoad(String cacheKey, Class<T> type, java.util.function.Supplier<T> dbLoader) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            String cached = jedis.get(cacheKey);
+            if (cached != null) {
+                System.out.println("Cache HIT: " + cacheKey);
+                return objectMapper.readValue(cached, type);
+            }
+
+            System.out.println("Cache MISS: " + cacheKey + " — fetching from DB");
+            T value = dbLoader.get();
+            if (value != null) {
+                jedis.setex(cacheKey, DEFAULT_TTL_SECONDS,
+                            objectMapper.writeValueAsString(value));
+            }
+            return value;
+        } catch (Exception e) {
+            // Cache failure should NOT crash the app — fallback to DB
+            System.err.println("Cache error, falling back to DB: " + e.getMessage());
+            return dbLoader.get();
+        }
+    }
+
+    /**
+     * Atomic increment for view counts — thread-safe, no locking needed.
+     */
+    public long incrementViewCount(String videoId) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            String key = "viewcount:" + videoId;
+            long newCount = jedis.incr(key);
+            // Set expiry only on first creation to avoid resetting TTL repeatedly
+            if (newCount == 1) {
+                jedis.expire(key, 3600); // Flush to DB at least once per hour
+            }
+            return newCount;
+        }
+    }
+
+    /**
+     * Retrieve current cached view count.
+     */
+    public long getViewCount(String videoId) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            String val = jedis.get("viewcount:" + videoId);
+            return val == null ? 0L : Long.parseLong(val);
+        }
+    }
+
+    /**
+     * Invalidate cache entry (e.g., when video metadata is updated).
+     */
+    public void invalidate(String cacheKey) {
+        try (Jedis jedis = jedisPool.getResource()) {
+            jedis.del(cacheKey);
+            System.out.println("Cache invalidated: " + cacheKey);
+        }
+    }
+}
+
+
+──────────────────────────────────────────────────────────────────────────────
+EXAMPLE 5: Load-Balanced Streaming Service with Circuit Breaker
+──────────────────────────────────────────────────────────────────────────────
+
+import org.springframework.web.bind.annotation.*;
+import org.springframework.http.*;
+import java.util.concurrent.atomic.*;
+import java.time.*;
+
+@RestController
+@RequestMapping("/api/v1/stream")
+public class StreamingController {
+
+    private final StorageService storageService;
+    private final RedisCacheService cacheService;
+    private final CircuitBreaker metadataCircuitBreaker;
+
+    public StreamingController(StorageService storageService, RedisCacheService cacheService) {
+        this.storageService = storageService;
+        this.cacheService = cacheService;
+        this.metadataCircuitBreaker = new CircuitBreaker("metadata-service", 5, Duration.ofSeconds(30));
+    }
+
+    /**
+     * Returns the HLS master manifest for a video.
+     * The manifest tells the player about all available quality levels.
+     */
+    @GetMapping("/{videoId}/master.m3u8")
+    public ResponseEntity<String> getMasterManifest(@PathVariable String videoId) {
+        // Check circuit breaker before calling metadata service
+        if (!metadataCircuitBreaker.allowRequest()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body("Service temporarily unavailable. Please try again.");
+        }
+
+        try {
+            String manifest = cacheService.getOrLoad(
+                "manifest:" + videoId,
+                String.class,
+                () -> storageService.fetchManifest(videoId)
+            );
+
+            metadataCircuitBreaker.recordSuccess();
+            return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/vnd.apple.mpegurl"))
+                .header("Cache-Control", "public, max-age=300")
+                .header("Access-Control-Allow-Origin", "*")  // Allow CDN caching
+                .body(manifest);
+
+        } catch (Exception e) {
+            metadataCircuitBreaker.recordFailure();
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+        }
+    }
+
+    /**
+     * Serves an individual video segment (e.g., segment002.ts for a given quality).
+     * In production, this would redirect to CDN — not serve bytes directly.
+     */
+    @GetMapping("/{videoId}/{quality}/{segment}")
+    public ResponseEntity<Void> getSegment(
+            @PathVariable String videoId,
+            @PathVariable String quality,
+            @PathVariable String segment) {
+
+        // Redirect to CDN — never serve video bytes through app server!
+        String cdnUrl = "https://cdn.example.com/videos/" + videoId +
+                        "/" + quality + "/" + segment;
+
+        return ResponseEntity.status(HttpStatus.FOUND)
+            .header("Location", cdnUrl)
+            .header("Cache-Control", "public, max-age=86400")
+            .build();
+    }
+
+    /**
+     * Track a view event asynchronously.
+     */
+    @PostMapping("/{videoId}/view")
+    public ResponseEntity<Void> recordView(
+            @PathVariable String videoId,
+            @RequestHeader(value = "X-User-Id", required = false) String userId) {
+
+        // Fire-and-forget: increment Redis counter, Kafka event for analytics
+        new Thread(() -> {
+            cacheService.incrementViewCount(videoId);
+            // Also publish to analytics queue for detailed tracking
+        }).start();
+
+        return ResponseEntity.ok().build();
+    }
+}
+
+// ─── Simple Circuit Breaker Implementation ────────────────────────────────
+
+class CircuitBreaker {
+
+    private final String name;
+    private final int failureThreshold;
+    private final Duration resetTimeout;
+
+    private enum State { CLOSED, OPEN, HALF_OPEN }
+
+    private volatile State state = State.CLOSED;
+    private final AtomicInteger failureCount = new AtomicInteger(0);
+    private volatile Instant lastFailureTime;
+
+    public CircuitBreaker(String name, int failureThreshold, Duration resetTimeout) {
+        this.name = name;
+        this.failureThreshold = failureThreshold;
+        this.resetTimeout = resetTimeout;
+    }
+
+    public boolean allowRequest() {
+        if (state == State.CLOSED) return true;
+        if (state == State.OPEN) {
+            if (Instant.now().isAfter(lastFailureTime.plus(resetTimeout))) {
+                state = State.HALF_OPEN;
+                System.out.println("Circuit " + name + " → HALF_OPEN (testing recovery)");
+                return true; // Allow one probe request
+            }
+            return false;
+        }
+        return true; // HALF_OPEN: allow the single probe request
+    }
+
+    public void recordSuccess() {
+        failureCount.set(0);
+        if (state != State.CLOSED) {
+            state = State.CLOSED;
+            System.out.println("Circuit " + name + " → CLOSED (service recovered)");
+        }
+    }
+
+    public void recordFailure() {
+        lastFailureTime = Instant.now();
+        int failures = failureCount.incrementAndGet();
+        if (failures >= failureThreshold && state == State.CLOSED) {
+            state = State.OPEN;
+            System.out.println("Circuit " + name + " → OPEN (too many failures: " + failures + ")");
+        }
+    }
+}
+
+
+──────────────────────────────────────────────────────────────────────────────
+EXAMPLE 6: Consistent Hashing for CDN/Cache Node Selection
+──────────────────────────────────────────────────────────────────────────────
+
+import java.util.*;
+import java.security.*;
+
+/**
+ * Consistent Hashing Ring.
+ * Ensures that adding/removing cache nodes minimally disrupts existing mappings.
+ * Used by CDNs and distributed caches to route requests.
+ */
+public class ConsistentHashRing {
+
+    private final TreeMap<Long, String> ring = new TreeMap<>();
+    private final int virtualNodesPerServer;
+    private final MessageDigest md5;
+
+    public ConsistentHashRing(int virtualNodesPerServer) throws NoSuchAlgorithmException {
+        this.virtualNodesPerServer = virtualNodesPerServer;
+        this.md5 = MessageDigest.getInstance("MD5");
+    }
+
+    public void addNode(String nodeId) {
+        // Add multiple virtual nodes per physical node for even distribution
+        for (int i = 0; i < virtualNodesPerServer; i++) {
+            long hash = hash(nodeId + "-vnode-" + i);
+            ring.put(hash, nodeId);
+        }
+        System.out.println("Added node: " + nodeId + " (" + virtualNodesPerServer + " virtual nodes)");
+    }
+
+    public void removeNode(String nodeId) {
+        for (int i = 0; i < virtualNodesPerServer; i++) {
+            long hash = hash(nodeId + "-vnode-" + i);
+            ring.remove(hash);
+        }
+        System.out.println("Removed node: " + nodeId);
+    }
+
+    /**
+     * Given a video segment key, find which CDN node should serve it.
+     */
+    public String getNode(String key) {
+        if (ring.isEmpty()) throw new RuntimeException("No nodes in ring");
+        long hash = hash(key);
+        // Find the first node clockwise from the hash
+        Map.Entry<Long, String> entry = ring.ceilingEntry(hash);
+        if (entry == null) entry = ring.firstEntry(); // Wrap around
+        return entry.getValue();
+    }
+
+    private long hash(String key) {
+        byte[] digest = md5.digest(key.getBytes());
+        // Use first 4 bytes as a long
+        return ((long)(digest[3] & 0xFF) << 24)
+             | ((long)(digest[2] & 0xFF) << 16)
+             | ((long)(digest[1] & 0xFF) << 8)
+             | ((long)(digest[0] & 0xFF));
+    }
+
+    public static void main(String[] args) throws Exception {
+        ConsistentHashRing ring = new ConsistentHashRing(150);
+
+        // Add 5 CDN edge nodes
+        ring.addNode("edge-node-mumbai");
+        ring.addNode("edge-node-london");
+        ring.addNode("edge-node-newyork");
+        ring.addNode("edge-node-singapore");
+        ring.addNode("edge-node-sydney");
+
+        // Simulate routing video segments to CDN nodes
+        String[] segments = {
+            "video-abc123-1080p-segment001.ts",
+            "video-abc123-1080p-segment002.ts",
+            "video-xyz789-720p-segment001.ts",
+            "video-xyz789-720p-segment002.ts"
+        };
+
+        System.out.println("\n--- Segment Routing ---");
+        for (String segment : segments) {
+            System.out.println(segment + " → " + ring.getNode(segment));
+        }
+
+        // Remove a node (simulating failure or maintenance)
+        System.out.println("\n--- After removing Singapore node ---");
+        ring.removeNode("edge-node-singapore");
+        for (String segment : segments) {
+            System.out.println(segment + " → " + ring.getNode(segment));
+        }
+        // Only segments that were on Singapore moved. Others unchanged.
+    }
+}
+
+
+──────────────────────────────────────────────────────────────────────────────
+EXAMPLE 7: Rate Limiter (Token Bucket Algorithm) — Protecting API Servers
+──────────────────────────────────────────────────────────────────────────────
+
+import java.util.concurrent.*;
+import java.util.*;
+
+/**
+ * Token Bucket Rate Limiter — prevents any single user or IP from
+ * overwhelming the API gateway during viral traffic spikes.
+ *
+ * Each user gets a bucket with N tokens.
+ * Each API request consumes 1 token.
+ * Tokens refill at a fixed rate.
+ * If bucket is empty → request rejected with HTTP 429.
+ */
+public class TokenBucketRateLimiter {
+
+    private static class Bucket {
+        double tokens;
+        long lastRefillTimestamp;
+        final double maxTokens;
+        final double refillRatePerSecond;
+
+        Bucket(double maxTokens, double refillRatePerSecond) {
+            this.maxTokens = maxTokens;
+            this.tokens = maxTokens;
+            this.refillRatePerSecond = refillRatePerSecond;
+            this.lastRefillTimestamp = System.currentTimeMillis();
+        }
+
+        synchronized boolean tryConsume() {
+            refill();
+            if (tokens >= 1.0) {
+                tokens -= 1.0;
+                return true; // Request allowed
+            }
+            return false; // Rate limit exceeded
+        }
+
+        private void refill() {
+            long now = System.currentTimeMillis();
+            double elapsedSeconds = (now - lastRefillTimestamp) / 1000.0;
+            tokens = Math.min(maxTokens, tokens + elapsedSeconds * refillRatePerSecond);
+            lastRefillTimestamp = now;
+        }
+    }
+
+    // Per-user buckets stored in a thread-safe, size-limited cache
+    private final ConcurrentHashMap<String, Bucket> buckets = new ConcurrentHashMap<>();
+
+    // Config: 60 requests per minute per user (1 per second with burst of 10)
+    private static final double MAX_TOKENS = 10;
+    private static final double REFILL_RATE = 1.0; // 1 token per second = 60/min
+
+    public boolean allowRequest(String userId) {
+        Bucket bucket = buckets.computeIfAbsent(userId,
+            k -> new Bucket(MAX_TOKENS, REFILL_RATE));
+        return bucket.tryConsume();
+    }
+
+    // Middleware-style usage (Spring filter concept)
+    public void handleApiRequest(String userId, String endpoint) {
+        if (!allowRequest(userId)) {
+            System.out.println("RATE LIMITED: " + userId + " → HTTP 429 Too Many Requests");
+            return;
+        }
+        System.out.println("ALLOWED: " + userId + " accessing " + endpoint);
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter();
+        String userId = "user-12345";
+
+        System.out.println("--- Simulating burst of 15 rapid requests ---");
+        for (int i = 1; i <= 15; i++) {
+            limiter.handleApiRequest(userId, "/api/v1/stream/video-abc/view");
+        }
+
+        System.out.println("\n--- Waiting 3 seconds to refill tokens ---");
+        Thread.sleep(3000);
+
+        System.out.println("\n--- After refill ---");
+        for (int i = 1; i <= 5; i++) {
+            limiter.handleApiRequest(userId, "/api/v1/stream/video-abc/view");
+        }
+    }
+}
+
+
+================================================================================
+14. SUMMARY — FULL REQUEST FLOW FOR 1 MILLION VIEWERS
+================================================================================
+
+  STEP 1: VIDEO UPLOAD (happens once)
+    ────────────────────────────────
+    Creator → API Gateway → Upload Service → Pre-signed S3 URL
+    Creator → S3 (direct upload, bypasses app server)
+    Creator → Upload Service (confirm completion)
+    Upload Service → Kafka ("video.uploaded" event)
+    Transcoding Workers (×100) → Consume event → Transcode video
+    → Creates 6 quality levels × thousands of segments = stored in S3
+    → Segments uploaded to CDN PoPs worldwide (pre-warmed for big creators)
+    → Metadata stored in PostgreSQL (sharded) + indexed in Elasticsearch
+
+  STEP 2: 1 MILLION VIEWERS START STREAMING
+    ─────────────────────────────────────────
+    1M users click play on their devices simultaneously
+
+    Per user flow:
+    [User] → [DNS (Anycast → nearest CDN PoP)] → [CDN Edge Node]
+      ↳ Request for master.m3u8 manifest
+      ↳ CDN checks cache → HIT (served in ~5ms) → user gets manifest
+
+    [Player] reads manifest → picks quality tier based on bandwidth
+    [Player] → requests segment-001.ts (first 2 seconds of video)
+      ↳ CDN HIT (already cached from the first viewer) → ~5ms response
+
+    ONLY for first request of each segment per CDN PoP:
+      CDN MISS → CDN → Origin (S3) → CDN caches segment → serves user
+      All subsequent requests → pure CDN cache hit
+
+  NET EFFECT:
+    ──────────────────────────────────────────────────────────────
+    Origin servers handle:    ~10,000 requests   (cache miss only)
+    CDN handles:          ~1,000,000,000 requests (99.999% hit ratio)
+    App servers handle:       ~1,000,000 requests (metadata/manifest)
+    
+    App server load is distributed across:
+      - 50+ Load-balanced application servers
+      - Redis handles 99% of metadata reads (sub-millisecond)
+      - DB handles ~1% of reads (cache misses only)
+    ──────────────────────────────────────────────────────────────
+
+  RESULT: Zero single points of failure. No single server is overloaded.
+  The load is distributed across:
+    → ~200 CDN PoPs worldwide
+    → ~50 app server instances (auto-scaled)
+    → ~20 DB replicas
+    → ~100 Redis nodes
+    → ~50 Kafka broker partitions
+
+================================================================================
+15. KEY TAKEAWAYS
+================================================================================
+
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │  1. CDN is the #1 reason 1M viewers don't destroy your servers.          │
+  │     Static video segments are cached and served from nearby edge nodes.  │
+  │                                                                          │
+  │  2. Adaptive Bitrate Streaming (HLS/DASH) makes video streaming          │
+  │     resilient to varying network conditions and perfect for CDN caching. │
+  │                                                                          │
+  │  3. Async processing via message queues (Kafka) decouples services       │
+  │     and absorbs traffic spikes without data loss.                        │
+  │                                                                          │
+  │  4. Caching at every layer (browser, CDN, Redis, DB) turns millions      │
+  │     of requests into a tiny fraction of actual DB/storage hits.          │
+  │                                                                          │
+  │  5. Horizontal auto-scaling + containerization (Kubernetes) means        │
+  │     capacity matches demand elastically without manual intervention.      │
+  │                                                                          │
+  │  6. Microservices allow each component to scale independently —          │
+  │     no single bottleneck brings down the entire platform.                │
+  │                                                                          │
+  │  7. Consistent hashing minimizes cache disruption when nodes             │
+  │     are added/removed during scaling events.                             │
+  │                                                                          │
+  │  8. Circuit breakers + graceful degradation ensure partial failures      │
+  │     don't cascade into full platform outages.                            │
+  │                                                                          │
+  │  9. Geographic redundancy (multi-region) eliminates single datacenter    │
+  │     as a single point of failure.                                        │
+  │                                                                          │
+  │ 10. Rate limiting (token bucket) at the API gateway protects all         │
+  │     downstream services from any single bad actor or traffic surge.      │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+================================================================================
+ TECHNOLOGIES REFERENCED IN THIS DOCUMENT
+================================================================================
+
+  Streaming Protocols   : HLS (HTTP Live Streaming), MPEG-DASH
+  Video Codecs          : H.264, H.265/HEVC, AV1
+  Object Storage        : AWS S3, Google Cloud Storage (GCS)
+  CDN Providers         : Cloudflare, Akamai, AWS CloudFront, Netflix Open Connect
+  Load Balancers        : NGINX, HAProxy, AWS ALB/NLB
+  Message Queues        : Apache Kafka, AWS SQS, RabbitMQ
+  Caching               : Redis, Memcached
+  Databases             : PostgreSQL, MySQL (relational); Cassandra (NoSQL)
+  Search                : Elasticsearch
+  Container Orchestration: Kubernetes (K8s)
+  Cloud Platforms       : AWS, Google Cloud (GCP), Microsoft Azure
+  Programming Language  : Java (Spring Boot, Kafka Client, Jedis for Redis)
+  Circuit Breaker Libs  : Resilience4j, Netflix Hystrix (deprecated)
+
+================================================================================
+ END OF DOCUMENT
+================================================================================

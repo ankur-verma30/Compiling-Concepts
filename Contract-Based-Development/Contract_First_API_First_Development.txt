@@ -1,0 +1,1564 @@
+================================================================================
+       CONTRACT-FIRST (API-FIRST) DEVELOPMENT
+================================================================================
+
+================================================================================
+WHAT IS API-FIRST / CONTRACT-FIRST DEVELOPMENT?
+================================================================================
+API-First Development (also called Contract-First Development) is a software design approach where the API contract is designed and finalized BEFORE any application code is written.
+
+The "contract" is typically an OpenAPI (formerly Swagger) YAML or JSON file that acts as the single source of truth for:
+  - What endpoints exist         (e.g., /users, /products/{id})
+  - What HTTP methods are used   (GET, POST, PUT, DELETE, PATCH)
+  - What the request looks like  (headers, query params, request body schema)
+  - What the response looks like (status codes, response body schema)
+  - Authentication mechanisms    (API Key, OAuth2, JWT Bearer)
+  - Error formats                (standardized error response models)
+
+Once the contract is agreed upon and committed, both frontend and backend teams can work independently and in parallel.
+
+Key Idea: "Design the API as a product first. Code is just the implementation detail."
+
+
+================================================================================
+THE PROBLEM IT SOLVES
+================================================================================
+WITHOUT Contract-First, teams face these common problems:
+
+  PROBLEM 1: Misalignment
+  ------------------------
+  Backend developer builds an endpoint like:
+    GET /user/getAll  -> returns { "users": [...] }
+
+  Frontend developer expected:
+    GET /users        -> returns { "data": [...] }
+
+  Result: Integration breaks. Time wasted. Blame game begins.
+
+  PROBLEM 2: Sequential Work (Blocker)
+  -------------------------------------
+  Frontend cannot start until backend is ready.
+  Backend may change responses without telling frontend.
+  Teams are blocked waiting on each other.
+
+  PROBLEM 3: Inconsistency
+  -------------------------
+  Different developers write endpoints with different naming conventions,
+  error formats, and response structures.
+
+  PROBLEM 4: Poor Documentation
+  ------------------------------
+  Documentation is written after the code (if ever), is often outdated,
+  and doesn't match the actual behavior.
+
+  PROBLEM 5: Regression Risk
+  ---------------------------
+  Changes to the API may break consumers (clients, mobile apps) because
+  there is no formal contract to protect them.
+
+Contract-First solves ALL of these by putting the contract at the center.
+
+
+================================================================================
+3. API-FIRST vs CODE-FIRST (COMPARISON)
+================================================================================
+
+Aspect              | Code-First                     | Contract-First (API-First)
+--------------------|--------------------------------|-----------------------------
+Starting Point      | Write code, generate docs later| Write YAML first, then code
+Source of Truth     | The codebase                   | The OpenAPI YAML file
+Documentation       | Often outdated                 | Always in sync with spec
+Parallel Work       | Teams must wait on each other  | Teams work independently
+Consistency         | Varies by developer            | Enforced by schema
+Client SDK          | Manually written               | Auto-generated
+Onboarding          | Read the code                  | Read the YAML
+Breaking Changes    | Hard to detect                 | Caught by contract diff tools
+Team Communication  | Verbal / informal              | YAML is the discussion artifact
+
+Which to use?
+  - Greenfield projects           -> Contract-First (best choice)
+  - Existing APIs                 -> Code-First (generate docs from code)
+  - Public APIs / Partner APIs    -> Contract-First (required for reliability)
+  - Quick internal scripts        -> Code-First (less overhead)
+
+
+================================================================================
+4. OPENAPI / SWAGGER SPECIFICATION
+================================================================================
+
+OpenAPI Specification (OAS) is the industry-standard format for defining
+RESTful APIs in a machine-readable format.
+
+History:
+  2010  -> Swagger created by Tony Tam at Wordnik
+  2015  -> Swagger donated to OpenAPI Initiative (Linux Foundation)
+  2017  -> OpenAPI 3.0 released (major upgrade)
+  2021  -> OpenAPI 3.1 released (aligned with JSON Schema)
+
+Key Terminology:
+  - Swagger    = The original name; still used for tooling (Swagger UI, Codegen)
+  - OpenAPI    = The current standard name for the specification format
+  - OAS        = OpenAPI Specification
+  - YAML / JSON = The file format in which the spec is written
+
+File naming conventions:
+  openapi.yaml
+  openapi.json
+  swagger.yaml
+  api-spec.yaml
+
+
+================================================================================
+5. ANATOMY OF AN OPENAPI YAML FILE
+================================================================================
+
+An OpenAPI 3.x file has these top-level sections:
+
+  openapi          -> Version of the OpenAPI spec (e.g., "3.0.3")
+  info             -> Metadata: title, version, description, contact
+  servers          -> Base URLs for different environments
+  tags             -> Logical groupings for endpoints
+  paths            -> All the endpoints and their operations
+  components       -> Reusable schemas, parameters, responses, security schemes
+  security         -> Global security requirements
+
+SECTION BREAKDOWN:
+
+  [1] openapi
+      Declares which version of OAS you're using.
+      openapi: "3.0.3"
+
+  [2] info
+      Human-readable metadata about the API.
+      Fields: title, version, description, termsOfService, contact, license
+
+  [3] servers
+      Where the API is hosted. Can list multiple environments.
+      Fields: url, description, variables (for templated URLs)
+
+  [4] paths
+      The heart of the spec. Each key is a URL path.
+      Under each path, you define operations (get, post, put, delete, patch).
+      Each operation has: summary, description, operationId, tags,
+                          parameters, requestBody, responses, security
+
+  [5] components
+      Reusable definitions referenced with $ref.
+      Sub-keys: schemas, responses, parameters, requestBodies,
+                headers, securitySchemes, examples, links, callbacks
+
+  [6] security
+      Applies security schemes globally across all endpoints.
+
+
+================================================================================
+6. FULL OPENAPI YAML CONTRACT EXAMPLE
+================================================================================
+
+Below is a complete, production-style OpenAPI 3.0 contract for a User
+Management API. Study each section carefully.
+
+----- FILE: openapi.yaml -------------------------------------------------------
+
+openapi: "3.0.3"
+
+info:
+  title: User Management API
+  description: |
+    A RESTful API for managing users in the system.
+    Supports CRUD operations with JWT-based authentication.
+  version: "1.0.0"
+  contact:
+    name: Backend Team
+    email: api-support@example.com
+  license:
+    name: Apache 2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+
+servers:
+  - url: https://api.example.com/v1
+    description: Production Server
+  - url: https://staging-api.example.com/v1
+    description: Staging Server
+  - url: http://localhost:8080/v1
+    description: Local Development
+
+tags:
+  - name: Users
+    description: Operations related to user management
+  - name: Auth
+    description: Authentication and token management
+
+security:
+  - BearerAuth: []
+
+paths:
+
+  /users:
+    get:
+      tags:
+        - Users
+      summary: Get all users
+      description: Returns a paginated list of all registered users.
+      operationId: getAllUsers
+      parameters:
+        - name: page
+          in: query
+          description: Page number (1-based)
+          required: false
+          schema:
+            type: integer
+            default: 1
+            minimum: 1
+        - name: size
+          in: query
+          description: Number of users per page
+          required: false
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 100
+        - name: sort
+          in: query
+          description: Sort field and direction (e.g., "name,asc")
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Successfully retrieved list of users
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserPageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    post:
+      tags:
+        - Users
+      summary: Create a new user
+      description: Registers a new user in the system.
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUserRequest'
+            examples:
+              example1:
+                summary: Standard user creation
+                value:
+                  name: "John Doe"
+                  email: "john.doe@example.com"
+                  password: "SecurePass@123"
+                  role: "USER"
+      responses:
+        '201':
+          description: User created successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Email already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /users/{userId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        description: Unique identifier of the user
+        schema:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+
+    get:
+      tags:
+        - Users
+      summary: Get user by ID
+      description: Returns the full profile of a specific user.
+      operationId: getUserById
+      responses:
+        '200':
+          description: User found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+    put:
+      tags:
+        - Users
+      summary: Update user
+      description: Replaces all fields of a user (full update).
+      operationId: updateUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUserRequest'
+      responses:
+        '200':
+          description: User updated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    delete:
+      tags:
+        - Users
+      summary: Delete user
+      description: Permanently deletes a user from the system.
+      operationId: deleteUser
+      responses:
+        '204':
+          description: User deleted successfully (no content)
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/login:
+    post:
+      tags:
+        - Auth
+      summary: User login
+      description: Authenticates a user and returns a JWT token.
+      operationId: loginUser
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT token obtained from /auth/login"
+
+  schemas:
+
+    CreateUserRequest:
+      type: object
+      required:
+        - name
+        - email
+        - password
+        - role
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 100
+          example: "John Doe"
+        email:
+          type: string
+          format: email
+          example: "john.doe@example.com"
+        password:
+          type: string
+          minLength: 8
+          format: password
+          example: "SecurePass@123"
+        role:
+          type: string
+          enum:
+            - USER
+            - ADMIN
+            - MODERATOR
+          default: USER
+
+    UpdateUserRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 100
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum:
+            - USER
+            - ADMIN
+            - MODERATOR
+
+    UserResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        name:
+          type: string
+          example: "John Doe"
+        email:
+          type: string
+          format: email
+          example: "john.doe@example.com"
+        role:
+          type: string
+          enum:
+            - USER
+            - ADMIN
+            - MODERATOR
+        createdAt:
+          type: string
+          format: date-time
+          example: "2024-01-15T10:30:00Z"
+        updatedAt:
+          type: string
+          format: date-time
+          example: "2024-01-20T14:00:00Z"
+
+    UserPageResponse:
+      type: object
+      properties:
+        content:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserResponse'
+        totalElements:
+          type: integer
+          example: 150
+        totalPages:
+          type: integer
+          example: 8
+        currentPage:
+          type: integer
+          example: 1
+        pageSize:
+          type: integer
+          example: 20
+
+    LoginRequest:
+      type: object
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+
+    AuthResponse:
+      type: object
+      properties:
+        token:
+          type: string
+          example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+        tokenType:
+          type: string
+          example: "Bearer"
+        expiresIn:
+          type: integer
+          description: Expiry time in seconds
+          example: 3600
+
+    ErrorResponse:
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        status:
+          type: integer
+          example: 400
+        error:
+          type: string
+          example: "Bad Request"
+        message:
+          type: string
+          example: "Validation failed"
+        path:
+          type: string
+          example: "/v1/users"
+
+  responses:
+    BadRequest:
+      description: Bad Request — Invalid input data
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    Unauthorized:
+      description: Unauthorized — Missing or invalid JWT token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    NotFound:
+      description: Not Found — Resource does not exist
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    UnprocessableEntity:
+      description: Unprocessable Entity — Semantic validation error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+    InternalServerError:
+      description: Internal Server Error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+----- END OF openapi.yaml ------------------------------------------------------
+
+
+================================================================================
+7. CODE GENERATION — HOW IT WORKS
+================================================================================
+
+Once the openapi.yaml is ready, you use a code generator to produce:
+  - Controller interfaces (server stub)
+  - Request/Response model classes (DTOs)
+  - Client SDKs (for frontend or other services to consume)
+  - API documentation (Swagger UI)
+
+POPULAR TOOLS:
+  1. OpenAPI Generator      (https://openapi-generator.tech)       [Recommended]
+  2. Swagger Codegen        (https://swagger.io/tools/swagger-codegen)
+  3. NSwag                  (for .NET / TypeScript)
+  4. openapi-typescript-codegen (for TypeScript clients)
+
+GENERATION COMMAND EXAMPLES:
+
+  # Generate Spring Boot server stub
+  openapi-generator-cli generate \
+    -i openapi.yaml \
+    -g spring \
+    -o ./generated/spring-server \
+    --additional-properties=interfaceOnly=true,useSpringBoot3=true
+
+  # Generate Java client
+  openapi-generator-cli generate \
+    -i openapi.yaml \
+    -g java \
+    -o ./generated/java-client
+
+  # Generate TypeScript/Axios client (for React/Vue frontend)
+  openapi-generator-cli generate \
+    -i openapi.yaml \
+    -g typescript-axios \
+    -o ./generated/ts-client
+
+  # Generate Python client
+  openapi-generator-cli generate \
+    -i openapi.yaml \
+    -g python \
+    -o ./generated/python-client
+
+  # Generate Angular client
+  openapi-generator-cli generate \
+    -i openapi.yaml \
+    -g typescript-angular \
+    -o ./generated/angular-client
+
+WHAT GETS GENERATED (Spring Boot example):
+  generated/
+  ├── src/main/java/
+  │   ├── api/
+  │   │   ├── UsersApi.java           <- Interface with all endpoint signatures
+  │   │   └── AuthApi.java
+  │   └── model/
+  │       ├── CreateUserRequest.java  <- Request DTO
+  │       ├── UserResponse.java       <- Response DTO
+  │       ├── LoginRequest.java
+  │       └── ErrorResponse.java
+
+
+================================================================================
+8. IMPLEMENTATION IN SPRING BOOT (JAVA)
+================================================================================
+
+STEP 1: Add dependency in pom.xml
+------------------------------------
+<dependency>
+    <groupId>org.openapitools</groupId>
+    <artifactId>openapi-generator-maven-plugin</artifactId>
+    <version>7.2.0</version>
+</dependency>
+
+<dependency>
+    <groupId>org.springdoc</groupId>
+    <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+    <version>2.3.0</version>
+</dependency>
+
+STEP 2: Configure Maven plugin in pom.xml
+-------------------------------------------
+<build>
+  <plugins>
+    <plugin>
+      <groupId>org.openapitools</groupId>
+      <artifactId>openapi-generator-maven-plugin</artifactId>
+      <version>7.2.0</version>
+      <executions>
+        <execution>
+          <goals>
+            <goal>generate</goal>
+          </goals>
+          <configuration>
+            <inputSpec>${project.basedir}/src/main/resources/openapi.yaml</inputSpec>
+            <generatorName>spring</generatorName>
+            <apiPackage>com.example.api</apiPackage>
+            <modelPackage>com.example.model</modelPackage>
+            <configOptions>
+              <interfaceOnly>true</interfaceOnly>
+              <useSpringBoot3>true</useSpringBoot3>
+              <useBeanValidation>true</useBeanValidation>
+              <dateLibrary>java8</dateLibrary>
+            </configOptions>
+          </configuration>
+        </execution>
+      </executions>
+    </plugin>
+  </plugins>
+</build>
+
+STEP 3: Generated Interface (auto-created — DO NOT edit)
+---------------------------------------------------------
+// UsersApi.java (auto-generated)
+@Generated
+public interface UsersApi {
+
+    @GetMapping("/users")
+    ResponseEntity<UserPageResponse> getAllUsers(
+        @RequestParam(required = false, defaultValue = "1") Integer page,
+        @RequestParam(required = false, defaultValue = "20") Integer size,
+        @RequestParam(required = false) String sort
+    );
+
+    @PostMapping("/users")
+    ResponseEntity<UserResponse> createUser(
+        @Valid @RequestBody CreateUserRequest createUserRequest
+    );
+
+    @GetMapping("/users/{userId}")
+    ResponseEntity<UserResponse> getUserById(
+        @PathVariable UUID userId
+    );
+
+    @PutMapping("/users/{userId}")
+    ResponseEntity<UserResponse> updateUser(
+        @PathVariable UUID userId,
+        @Valid @RequestBody UpdateUserRequest updateUserRequest
+    );
+
+    @DeleteMapping("/users/{userId}")
+    ResponseEntity<Void> deleteUser(
+        @PathVariable UUID userId
+    );
+}
+
+STEP 4: Developer implements the interface (YOU write this)
+------------------------------------------------------------
+// UserController.java (you write this)
+@RestController
+@RequiredArgsConstructor
+public class UserController implements UsersApi {
+
+    private final UserService userService;
+
+    @Override
+    public ResponseEntity<UserPageResponse> getAllUsers(
+            Integer page, Integer size, String sort) {
+        UserPageResponse response = userService.getAllUsers(page, size, sort);
+        return ResponseEntity.ok(response);
+    }
+
+    @Override
+    public ResponseEntity<UserResponse> createUser(
+            CreateUserRequest createUserRequest) {
+        UserResponse created = userService.createUser(createUserRequest);
+        return ResponseEntity.status(HttpStatus.CREATED).body(created);
+    }
+
+    @Override
+    public ResponseEntity<UserResponse> getUserById(UUID userId) {
+        UserResponse user = userService.getUserById(userId);
+        return ResponseEntity.ok(user);
+    }
+
+    @Override
+    public ResponseEntity<UserResponse> updateUser(
+            UUID userId, UpdateUserRequest updateUserRequest) {
+        UserResponse updated = userService.updateUser(userId, updateUserRequest);
+        return ResponseEntity.ok(updated);
+    }
+
+    @Override
+    public ResponseEntity<Void> deleteUser(UUID userId) {
+        userService.deleteUser(userId);
+        return ResponseEntity.noContent().build();
+    }
+}
+
+STEP 5: Service Layer
+---------------------
+// UserService.java (you write this)
+@Service
+@RequiredArgsConstructor
+public class UserService {
+
+    private final UserRepository userRepository;
+    private final UserMapper userMapper;
+
+    public UserPageResponse getAllUsers(Integer page, Integer size, String sort) {
+        Pageable pageable = PageRequest.of(page - 1, size,
+                Sort.by(sort != null ? sort : "createdAt"));
+        Page<User> userPage = userRepository.findAll(pageable);
+        return userMapper.toPageResponse(userPage);
+    }
+
+    public UserResponse createUser(CreateUserRequest request) {
+        if (userRepository.existsByEmail(request.getEmail())) {
+            throw new EmailAlreadyExistsException("Email already registered");
+        }
+        User user = userMapper.toEntity(request);
+        user.setPassword(passwordEncoder.encode(request.getPassword()));
+        User saved = userRepository.save(user);
+        return userMapper.toResponse(saved);
+    }
+
+    public UserResponse getUserById(UUID userId) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new UserNotFoundException("User not found: " + userId));
+        return userMapper.toResponse(user);
+    }
+
+    // ... other methods
+}
+
+STEP 6: Springdoc / Swagger UI configuration
+---------------------------------------------
+// SwaggerConfig.java
+@Configuration
+public class SwaggerConfig {
+
+    @Bean
+    public OpenAPI customOpenAPI() {
+        return new OpenAPI()
+                .info(new Info()
+                        .title("User Management API")
+                        .version("1.0.0")
+                        .description("API for managing users"))
+                .addSecurityItem(new SecurityRequirement().addList("BearerAuth"))
+                .components(new Components()
+                        .addSecuritySchemes("BearerAuth",
+                                new SecurityScheme()
+                                        .type(SecurityScheme.Type.HTTP)
+                                        .scheme("bearer")
+                                        .bearerFormat("JWT")));
+    }
+}
+
+// Access Swagger UI at: http://localhost:8080/swagger-ui.html
+
+
+================================================================================
+9. IMPLEMENTATION IN NODE.JS / EXPRESS
+================================================================================
+
+STEP 1: Install dependencies
+------------------------------
+npm install express express-openapi-validator swagger-ui-express js-yaml
+npm install --save-dev @openapitools/openapi-generator-cli
+
+STEP 2: Generate TypeScript types
+-----------------------------------
+npx openapi-generator-cli generate \
+  -i openapi.yaml \
+  -g typescript-node \
+  -o ./src/generated
+
+STEP 3: Setup Express with OpenAPI validation middleware
+---------------------------------------------------------
+// app.js
+const express = require('express');
+const { OpenApiValidator } = require('express-openapi-validator');
+const swaggerUi = require('swagger-ui-express');
+const YAML = require('js-yaml');
+const fs = require('fs');
+
+const app = express();
+app.use(express.json());
+
+// Load the OpenAPI spec
+const apiSpec = YAML.load(fs.readFileSync('./openapi.yaml', 'utf8'));
+
+// Serve Swagger UI
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(apiSpec));
+
+// Validate all requests/responses against the spec
+app.use(
+  OpenApiValidator.middleware({
+    apiSpec: './openapi.yaml',
+    validateRequests: true,    // Validate incoming requests
+    validateResponses: true,   // Validate outgoing responses
+  })
+);
+
+// Routes
+const userRoutes = require('./routes/users');
+app.use('/v1', userRoutes);
+
+// Error handler
+app.use((err, req, res, next) => {
+  res.status(err.status || 500).json({
+    timestamp: new Date().toISOString(),
+    status: err.status || 500,
+    error: err.message,
+    path: req.path
+  });
+});
+
+app.listen(8080, () => console.log('Server running on port 8080'));
+
+STEP 4: Route handlers
+------------------------
+// routes/users.js
+const express = require('express');
+const router = express.Router();
+const userController = require('../controllers/userController');
+
+router.get('/users', userController.getAllUsers);
+router.post('/users', userController.createUser);
+router.get('/users/:userId', userController.getUserById);
+router.put('/users/:userId', userController.updateUser);
+router.delete('/users/:userId', userController.deleteUser);
+
+module.exports = router;
+
+// controllers/userController.js
+const userService = require('../services/userService');
+
+const getAllUsers = async (req, res, next) => {
+  try {
+    const { page = 1, size = 20, sort } = req.query;
+    const result = await userService.getAllUsers(page, size, sort);
+    res.status(200).json(result);
+  } catch (err) {
+    next(err);
+  }
+};
+
+const createUser = async (req, res, next) => {
+  try {
+    const user = await userService.createUser(req.body);
+    res.status(201).json(user);
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ... other handlers
+module.exports = { getAllUsers, createUser, /* ... */ };
+
+
+================================================================================
+10. IMPLEMENTATION IN PYTHON (FASTAPI)
+================================================================================
+
+FastAPI is naturally API-first friendly — it generates OpenAPI specs from code,
+but you can also validate against a pre-written spec.
+
+STEP 1: Install dependencies
+------------------------------
+pip install fastapi uvicorn openapi-spec-validator pydantic
+
+STEP 2: Generate models from OpenAPI spec
+-------------------------------------------
+pip install datamodel-code-generator
+
+datamodel-codegen \
+  --input openapi.yaml \
+  --input-file-type openapi \
+  --output ./models/generated.py
+
+STEP 3: FastAPI App
+---------------------
+# main.py
+from fastapi import FastAPI, HTTPException, Query
+from uuid import UUID
+from models.generated import (
+    CreateUserRequest, UserResponse, UserPageResponse,
+    UpdateUserRequest, LoginRequest, AuthResponse
+)
+
+app = FastAPI(
+    title="User Management API",
+    version="1.0.0",
+    docs_url="/api-docs"
+)
+
+@app.get("/v1/users", response_model=UserPageResponse)
+async def get_all_users(
+    page: int = Query(default=1, ge=1),
+    size: int = Query(default=20, ge=1, le=100),
+    sort: str = Query(default=None)
+):
+    users = await user_service.get_all_users(page, size, sort)
+    return users
+
+@app.post("/v1/users", response_model=UserResponse, status_code=201)
+async def create_user(request: CreateUserRequest):
+    if await user_service.email_exists(request.email):
+        raise HTTPException(status_code=409, detail="Email already exists")
+    user = await user_service.create_user(request)
+    return user
+
+@app.get("/v1/users/{user_id}", response_model=UserResponse)
+async def get_user_by_id(user_id: UUID):
+    user = await user_service.get_user_by_id(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
+
+@app.put("/v1/users/{user_id}", response_model=UserResponse)
+async def update_user(user_id: UUID, request: UpdateUserRequest):
+    user = await user_service.update_user(user_id, request)
+    return user
+
+@app.delete("/v1/users/{user_id}", status_code=204)
+async def delete_user(user_id: UUID):
+    await user_service.delete_user(user_id)
+
+# Run with: uvicorn main:app --reload
+# Swagger UI at: http://localhost:8000/api-docs
+
+
+================================================================================
+11. VERSIONING THE API CONTRACT
+================================================================================
+
+Version your API contract to prevent breaking changes from affecting consumers.
+
+STRATEGY 1: URL Path Versioning
+---------------------------------
+/v1/users
+/v2/users
+
+In openapi.yaml:
+  servers:
+    - url: https://api.example.com/v1
+    - url: https://api.example.com/v2
+
+STRATEGY 2: Header Versioning
+-------------------------------
+  parameters:
+    - name: API-Version
+      in: header
+      required: true
+      schema:
+        type: string
+        enum: ["v1", "v2"]
+
+STRATEGY 3: Git Branching
+---------------------------
+  main           -> Current stable contract
+  feature/v2-api -> New version under development
+  tags: v1.0.0, v1.1.0, v2.0.0
+
+BACKWARD COMPATIBILITY RULES:
+  Safe  changes (non-breaking):
+    + Adding new optional fields to responses
+    + Adding new optional request parameters
+    + Adding new endpoints
+    + Adding new enum values (with caution)
+
+  Unsafe changes (breaking):
+    - Removing fields from responses
+    - Renaming fields
+    - Changing field types
+    - Making optional fields required
+    - Removing endpoints
+    - Changing HTTP methods
+
+DETECTING BREAKING CHANGES:
+  Use openapi-diff tool:
+    openapi-diff v1/openapi.yaml v2/openapi.yaml --fail-on-incompatible
+
+
+================================================================================
+12. VALIDATION & TESTING AGAINST THE CONTRACT
+================================================================================
+
+CONTRACT TESTING (Verify implementation matches the spec)
+----------------------------------------------------------
+
+Using Dredd (Node.js based):
+  npm install -g dredd
+  dredd openapi.yaml http://localhost:8080
+
+Using Schemathesis (Python based):
+  pip install schemathesis
+  schemathesis run openapi.yaml --base-url=http://localhost:8080
+
+Using Rest Assured (Java):
+  // Validate response against schema
+  given()
+    .when()
+    .get("/v1/users")
+    .then()
+    .statusCode(200)
+    .body(matchesJsonSchemaInClasspath("schemas/UserPageResponse.json"));
+
+POSTMAN COLLECTION GENERATION:
+  openapi-generator-cli generate \
+    -i openapi.yaml \
+    -g postman \
+    -o ./postman
+
+UNIT TESTING CONTROLLER LAYER (Spring Boot):
+  @WebMvcTest(UserController.class)
+  class UserControllerTest {
+
+      @Test
+      void getAllUsers_ShouldReturn200() throws Exception {
+          when(userService.getAllUsers(1, 20, null))
+              .thenReturn(mockPageResponse());
+
+          mockMvc.perform(get("/v1/users")
+                  .accept(MediaType.APPLICATION_JSON))
+              .andExpect(status().isOk())
+              .andExpect(jsonPath("$.content").isArray())
+              .andExpect(jsonPath("$.totalElements").isNumber());
+      }
+
+      @Test
+      void createUser_WithInvalidEmail_ShouldReturn400() throws Exception {
+          String invalidBody = """
+              {"name":"John","email":"not-valid","password":"pass123"}
+          """;
+          mockMvc.perform(post("/v1/users")
+                  .contentType(MediaType.APPLICATION_JSON)
+                  .content(invalidBody))
+              .andExpect(status().isBadRequest());
+      }
+  }
+
+
+================================================================================
+13. CI/CD INTEGRATION
+================================================================================
+
+A robust API-First workflow includes these CI/CD pipeline steps:
+
+PIPELINE STAGES:
+  1. Lint spec         -> Validate YAML syntax and OAS rules
+  2. Diff check        -> Detect breaking changes vs previous version
+  3. Generate code     -> Run openapi-generator
+  4. Build             -> Compile the generated + implemented code
+  5. Test              -> Run unit + contract tests
+  6. Deploy            -> Deploy if all checks pass
+  7. Publish docs      -> Update hosted Swagger UI / developer portal
+
+GITHUB ACTIONS EXAMPLE (.github/workflows/api-check.yml):
+-----------------------------------------------------------
+name: API Contract CI
+
+on: [push, pull_request]
+
+jobs:
+  lint-spec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Install spectral
+        run: npm install -g @stoplight/spectral-cli
+      - name: Lint OpenAPI spec
+        run: spectral lint openapi.yaml
+
+  breaking-change-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+        with:
+          fetch-depth: 0
+      - name: Check for breaking changes
+        uses: oasdiff/oasdiff-action@main
+        with:
+          base: origin/main:openapi.yaml
+          revision: openapi.yaml
+          fail-on-diff: breaking
+
+  generate-and-build:
+    runs-on: ubuntu-latest
+    needs: [lint-spec, breaking-change-check]
+    steps:
+      - uses: actions/checkout@v3
+      - name: Generate code
+        run: |
+          docker run --rm \
+            -v ${PWD}:/local openapitools/openapi-generator-cli generate \
+            -i /local/openapi.yaml \
+            -g spring \
+            -o /local/generated
+      - name: Build project
+        run: mvn clean package -DskipTests
+      - name: Run tests
+        run: mvn test
+
+
+================================================================================
+14. TOOLS ECOSYSTEM
+================================================================================
+
+DESIGN & EDITING:
+  - Stoplight Studio   (GUI editor for OpenAPI — best for teams)
+  - SwaggerHub         (Collaborative API design platform)
+  - Insomnia Designer  (API design with built-in testing)
+  - VS Code + OpenAPI  (openapi.yaml extension)
+
+LINTING:
+  - Spectral           (Rules engine for OpenAPI linting)
+  - vacuum             (Fast OpenAPI linter in Go)
+  - openapi-lint       (npm package)
+
+CODE GENERATION:
+  - OpenAPI Generator  (50+ client/server languages)
+  - Swagger Codegen    (older but widely used)
+  - NSwag              (.NET and TypeScript focused)
+  - Kiota              (Microsoft's generator, TypeScript/C#/Java/Python)
+  - oapi-codegen       (Go specific)
+
+TESTING:
+  - Dredd              (Contract testing CLI)
+  - Schemathesis       (Property-based testing from spec)
+  - Pact               (Consumer-driven contract testing)
+  - Postman            (Manual + automated testing with spec import)
+
+DOCUMENTATION:
+  - Swagger UI         (Interactive API docs, browser-based)
+  - Redoc              (Beautiful static API docs)
+  - Stoplight Elements (Embeddable docs component)
+  - readme.io          (Developer portal with spec integration)
+
+MOCKING:
+  - Prism (by Stoplight)   (Mock server from spec, zero code)
+  - WireMock               (Java-based mock server)
+  - Microcks               (Microservices mocking platform)
+
+  # Start a mock server instantly from your spec:
+  npx @stoplight/prism-cli mock openapi.yaml
+
+DIFF & BREAKING CHANGE DETECTION:
+  - oasdiff            (Go CLI tool, GitHub Action available)
+  - openapi-diff       (Java CLI tool)
+  - Bump.sh            (Changelog + diff hosting service)
+
+
+================================================================================
+15. BEST PRACTICES
+================================================================================
+
+CONTRACT DESIGN:
+  [1]  Use $ref for every reusable schema — don't repeat schema inline.
+  [2]  Always define error responses for every endpoint.
+  [3]  Use consistent naming: camelCase for JSON fields, kebab-case for URLs.
+  [4]  Give every operation a unique, descriptive operationId.
+       Good:   operationId: getUserById
+       Bad:    operationId: getUser1
+
+  [5]  Document every field with description, example, and constraints.
+  [6]  Use semantic HTTP status codes correctly:
+         200 OK           -> Successful GET / PUT
+         201 Created      -> Successful POST that creates a resource
+         204 No Content   -> Successful DELETE
+         400 Bad Request  -> Invalid input (client error)
+         401 Unauthorized -> Not authenticated
+         403 Forbidden    -> Authenticated but not authorized
+         404 Not Found    -> Resource doesn't exist
+         409 Conflict     -> Business rule conflict (e.g., duplicate email)
+         422 Unprocessable -> Semantic validation failure
+         500 Internal     -> Server-side error
+
+  [7]  Version from Day 1, even if only at /v1.
+  [8]  Keep the spec in the same Git repository as the code.
+  [9]  Review the spec like you review code — use Pull Requests.
+  [10] Add examples to every schema to power mock servers.
+
+IMPLEMENTATION:
+  [1]  Never modify generated code — regenerate instead.
+  [2]  Put generated code in a /generated folder, add to .gitignore.
+  [3]  Implement only the generated interface, not new endpoints outside it.
+  [4]  Run contract tests on every build.
+  [5]  Use validation annotations from the generated models (@Valid, @NotNull).
+
+
+================================================================================
+16. COMMON MISTAKES TO AVOID
+================================================================================
+
+MISTAKE 1: Modifying generated code
+  Problem:  Next time you regenerate, your changes are lost.
+  Fix:      Use delegation pattern — wrap the generated interface.
+
+MISTAKE 2: Designing the API for your database schema
+  Problem:  Exposes internal structure; tightly couples frontend to DB.
+  Fix:      Design for the client's needs, not the database.
+
+MISTAKE 3: Not defining error responses
+  Problem:  Clients don't know how to handle errors consistently.
+  Fix:      Always define 4xx and 5xx responses in every endpoint.
+
+MISTAKE 4: Not using $ref for reusable components
+  Problem:  Duplicated schemas drift apart over time.
+  Fix:      Extract every schema to components/schemas and use $ref.
+
+MISTAKE 5: Designing overly chatty APIs
+  Problem:  Frontend needs 10 API calls to render one screen.
+  Fix:      Design for the use case, not CRUD. Consider BFF (Backend for Frontend).
+
+MISTAKE 6: Missing pagination for list endpoints
+  Problem:  Returns all records in one response; breaks at scale.
+  Fix:      Always add page/size parameters and return PageResponse objects.
+
+MISTAKE 7: Ignoring backward compatibility
+  Problem:  Renaming a field breaks all existing clients.
+  Fix:      Run breaking change detection in CI before merging.
+
+MISTAKE 8: Using generic names
+  Problem:  operationId: getData, schema: Response
+  Fix:      operationId: getOrderById, schema: OrderResponse
+
+
+================================================================================
+17. REAL-WORLD USE CASE WALKTHROUGH
+================================================================================
+
+SCENARIO: Building an e-commerce API for a mobile app, web app, and
+          third-party integrations.
+
+PHASE 1: Discovery (Week 1)
+  - Product, frontend, backend, and mobile teams meet.
+  - Define what data the app needs on each screen.
+  - Agree on URL patterns, naming, auth strategy.
+
+PHASE 2: Contract Design (Week 2)
+  - Backend team drafts openapi.yaml in Stoplight Studio.
+  - Frontend and mobile teams review and give feedback.
+  - PR is opened, spec is reviewed, refined, and merged.
+
+PHASE 3: Parallel Development (Weeks 3-6)
+  Backend team:
+    - Generates Spring Boot controller interfaces.
+    - Implements services, repositories, business logic.
+    - Runs contract tests (Dredd/Schemathesis) on every build.
+
+  Frontend team:
+    - Generates TypeScript-Axios client SDK from spec.
+    - Mocks API responses using Prism mock server.
+    - Builds React components using generated types.
+
+  Mobile team:
+    - Generates Swift/Kotlin client SDK from spec.
+    - Builds mobile screens against the mock server.
+
+PHASE 4: Integration (Week 7)
+  - Backend is complete. Frontend/mobile switch from mock to real API.
+  - Integration is smooth because both sides followed the contract.
+  - Minor adjustments made — any changes go through spec-first PR process.
+
+PHASE 5: Deployment
+  - API deployed to staging. Contract tests run against staging.
+  - Third-party partners consume the published spec from developer portal.
+  - Production deployment.
+
+
+================================================================================
+18. BENEFITS & DRAWBACKS
+================================================================================
+
+BENEFITS:
+  + Single source of truth for the entire API
+  + Frontend and backend teams work in parallel (no blockers)
+  + Automatic code generation (saves hours of boilerplate)
+  + Built-in, always-accurate documentation (Swagger UI)
+  + Standardized error handling and response structure
+  + Contract testing prevents regressions
+  + Easy to onboard new developers (read the spec, not the code)
+  + Third-party integrations are straightforward
+  + Breaking changes detected before they reach production
+  + Mock servers enable frontend to develop without a running backend
+
+DRAWBACKS:
+  - Initial learning curve for OpenAPI YAML syntax
+  - Upfront time investment to design the contract
+  - Requires discipline — developers must not bypass the spec
+  - Generated code can be verbose or opinionated
+  - Complex workflows (streaming, WebSocket) are harder to spec
+  - Overhead for very small or internal-only APIs
+
+WHEN TO USE:
+  YES -> Public APIs, partner APIs, mobile-facing APIs, microservices,
+         large teams, long-lived projects, products with multiple consumers.
+  NO  -> Quick internal scripts, tiny single-developer projects,
+         APIs that will be replaced soon.
+
+
+================================================================================
+19. KEY INTERVIEW QUESTIONS & ANSWERS
+================================================================================
+
+Q1: What is Contract-First API Development?
+A:  It is an approach where the API interface (OpenAPI/Swagger YAML) is defined
+    and agreed upon before any backend code is written. The contract specifies
+    all endpoints, request/response schemas, and status codes, serving as the
+    single source of truth for all teams.
+
+Q2: What is the difference between API-First and Code-First?
+A:  In Code-First, you write the code and generate API documentation from it.
+    In API-First (Contract-First), you write the contract first and generate
+    code from it. API-First promotes better design, enables parallel development,
+    and keeps documentation always in sync.
+
+Q3: What format is the API contract written in?
+A:  OpenAPI Specification (OAS), written in YAML or JSON. The most common
+    versions are OpenAPI 3.0.x and 3.1.0.
+
+Q4: What are the key sections of an OpenAPI spec?
+A:  openapi (version), info (metadata), servers (base URLs), paths (endpoints),
+    components (reusable schemas, responses, security schemes), and
+    security (global auth requirements).
+
+Q5: How does code generation work in Contract-First?
+A:  Tools like OpenAPI Generator read the YAML contract and generate:
+    - Server-side controller interfaces (implement by the dev, not modified)
+    - Model/DTO classes for request and response objects
+    - Client SDKs in various languages for consumers
+    The developer implements the generated interface, not free-form endpoints.
+
+Q6: How do you prevent breaking changes in a Contract-First API?
+A:  By using breaking change detection tools (like oasdiff) in CI/CD pipelines.
+    Any PR that modifies the spec is checked — if it removes/renames fields or
+    changes types, the build fails until the change is versioned properly.
+
+Q7: How does Contract-First enable parallel development?
+A:  Once the contract is agreed upon and merged, backend and frontend can work
+    independently. Frontend uses a mock server (like Prism) that serves
+    responses based on the contract's examples, so it doesn't need the real
+    backend to be ready.
+
+Q8: What is the role of operationId in OpenAPI?
+A:  operationId is a unique identifier for each API operation. It's used by
+    code generators to name the generated methods. Good operationIds should
+    be descriptive (e.g., getUserById, createOrder).
+
+Q9: What are components in OpenAPI used for?
+A:  components holds reusable definitions: schemas (data models), parameters,
+    request bodies, responses, headers, and security schemes. They are
+    referenced using $ref to avoid duplication and maintain consistency.
+
+Q10: What tools would you use for contract testing?
+A:  Dredd (CLI tool that calls every endpoint defined in the spec and validates
+    actual responses against it), Schemathesis (generates random test cases from
+    the spec), and Pact (for consumer-driven contract testing in microservices).
+
+
+Q11: What Happens When the Contract Changes Mid-Development?
+A: There are two types of changes and they have very different consequences:
+
+TYPE 1 — Non-Breaking Changes (Safe ✅)
+These don't break existing consumers and can be merged freely:
+
+| Change                                         | Example                                                                |
+| ---------------------------------------------- | ---------------------------------------------------------------------- |
+| Adding a new optional field to a response      | Adding `profilePicUrl` to `UserResponse`                               |
+| Adding a new optional query parameter          | Adding `?includeDeleted=true`                                          |
+| Adding a brand new endpoint                    | Adding `GET /users/{id}/orders`                                        |
+| Adding more descriptive documentation/examples | Updating API documentation, descriptions, or examples (no code impact) |
+
+
+TYPE 2 — Breaking Changes (Dangerous 💥)
+These break anyone already coding against the old contract:
+
+| Change                                         | Impact                                                  |
+| ---------------------------------------------- | ------------------------------------------------------- |
+| Renaming a field (`userId` → `id`)             | Frontend code breaks, generated models break            |
+| Removing a field from a response               | Consumers lose data silently                            |
+| Changing a type (`string` → `integer`)         | Type errors, deserialization issues, and build failures |
+| Making an optional field required              | Existing requests fail validation                       |
+| Removing an endpoint                           | Clients receive `404 Not Found` errors                  |
+| Changing an HTTP method (e.g., `GET` → `POST`) | Existing client calls fail                              |
+
+The Real Danger — The Cascade Effect
+When a contract changes mid-development, it triggers a cascade:
+
+Contract YAML changed
+       ↓
+Code regenerated (generated models/interfaces updated)
+       ↓
+Developer's hand-written controller no longer matches interface
+       ↓
+Build FAILS (compile error in Java/TypeScript)
+       ↓
+Frontend TypeScript types are now wrong
+       ↓
+Mobile SDK is now outdated
+       ↓
+Mock server returns old structure
+       ↓
+Integration tests break
+How to Handle It Properly
+1. The Golden Rule — Contract Changes Go Through PR Review
+Never let one person silently change the YAML. Every contract change must be:
+
+Branch → Pull Request → Team Review → Merge
+The PR description must answer:
+
+Why is this change needed?
+Is it breaking or non-breaking?
+Who is affected (frontend, mobile, partners)?
+What is the migration plan?
+2. Automate Breaking Change Detection in CI
+When a PR modifies openapi.yaml, your pipeline should automatically fail if it's a breaking change:
+
+yaml
+# .github/workflows/api-check.yml
+- name: Detect breaking changes
+  uses: oasdiff/oasdiff-action@main
+  with:
+    base: origin/main:openapi.yaml   # old version
+    revision: openapi.yaml           # new version
+    fail-on-diff: breaking           # block merge if breaking
+The developer is forced to justify the change before it can merge.
+
+3. The Three Strategies When a Breaking Change Is Truly Needed
+Strategy A — Expand-Contract Pattern (Recommended)
+
+Instead of renaming/removing immediately, you do it in two phases:
+
+Phase 1 (Expand):   Add the new field alongside the old one
+                    Return BOTH userId AND id in the response
+                    Both frontend and backend now updated
+
+Phase 2 (Contract): Remove the old field after all consumers migrated
+                    Deploy the cleanup
+This means no consumer ever breaks — they migrate at their own pace.
+
+Strategy B — API Versioning
+
+Create a new version of the contract:
+
+/v1/users   ← old contract, kept alive for existing consumers
+/v2/users   ← new contract with the breaking change
+yaml
+# openapi.yaml
+servers:
+  - url: /v1   # old — maintained
+  - url: /v2   # new — breaking changes live here
+Both versions run in production simultaneously until consumers migrate.
+
+Strategy C — Feature Flag / Negotiation Header
+
+yaml
+parameters:
+  - name: API-Version
+    in: header
+    schema:
+      type: string
+      enum: ["2024-01-01", "2024-06-01"]  # Stripe-style date versioning
+Consumer sends which contract version they want. Server responds accordingly. This is how Stripe manages their API.
+
+4. Regenerate Code Immediately After a Contract Change
+The moment the new YAML is merged:
+
+bash
+# Backend regenerates interfaces and models
+mvn clean generate-sources
+
+# Frontend regenerates TypeScript client
+npx openapi-generator-cli generate -i openapi.yaml -g typescript-axios -o ./src/generated
+
+# Mobile regenerates SDK
+openapi-generator-cli generate -i openapi.yaml -g swift5 -o ./ios/generated
+Build errors immediately surface everywhere that needs updating — no surprises at integration time.
+
+5. Communication Protocol
+When a contract change is proposed, follow this checklist:
+[ ] Slack/Teams message in #api-changes channel
+[ ] Tag all affected teams in the PR
+[ ] State: breaking or non-breaking
+[ ] Give 24-48 hrs for teams to review before merging
+[ ] Update the CHANGELOG
+[ ] Bump the version number in the spec (info.version)
+[ ] Update mock server so all teams get the new behavior
+
+| Situation                 | Bad Practice 🚫                          | Good Practice ✅                                                                                               |
+| ------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Field needs renaming      | Rename directly in YAML and push to main | Use Expand-Contract pattern across multiple PRs (add new field, migrate consumers, then remove old field) |
+| New required field needed | Mark `required: true` immediately        | Introduce it as optional first, then make it required in a new API version (`v2`)                             |
+| Endpoint removed          | Delete the endpoint from YAML directly   | Mark it as deprecated, communicate timelines, and remove it after a sunset period                             |
+| Contract changed          | Inform the team verbally                 | Use automated contract diff checks in CI/CD and mandatory PR reviews                                          |
+| Late-stage design change  | Quickly hack in a breaking change        | Assess impact, consider backward compatibility, and use API versioning if necessary                           |
+
+
+🔷 The deprecated Flag — Your Safety Net
+OpenAPI has a built-in way to warn consumers before you remove something:
+yaml
+/users/{userId}:
+  get:
+    deprecated: true       # Shows warning in Swagger UI
+    summary: "DEPRECATED: Use /v2/users/{userId} instead"
+This gives consumers time to migrate before you actually remove it.
